@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SC2015: check() always returns 0, so "A && check || check" acts as if/else here.
+# SC2016: the grep pattern further down is an intentional literal.
+# shellcheck disable=SC2015,SC2016
 # SwayRTC auth hardening checks against the isolated test env (port 8784).
 # Never touches production 8777.
 set -uo pipefail
@@ -220,7 +223,6 @@ echo "     ipv6 /64 attempt codes:$codes6 -> $c"
 [ "$c" = "429" ] && check "IPv6 failures grouped by /64" yes yes || check "IPv6 failures grouped by /64" yes no
 
 # ------------------------------------------------------------------ 10b. production-equivalence headers
-prod=(-H 'Origin: https://swayrtc.example.com' -H 'x-forwarded-proto: https')
 code=$(curl -sS -m 8 -D /tmp/prod_hdr -o /dev/null -w '%{http_code}' -X POST "$BASE/api/login" \
   -H 'Host: swayrtc.example.com' -H 'x-forwarded-proto: https' -H 'Origin: https://swayrtc.example.com' \
   -H 'content-type: application/json' -c /tmp/authjar_prod \
