@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+      - name: Check capture script syntax
+        run: bash -n capture-sway.sh
+      - name: ShellCheck capture script
+        run: shellcheck capture-sway.sh
+      - name: Cargo check (native)
+        working-directory: native
+        run: cargo check --all-targets
