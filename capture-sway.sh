@@ -35,6 +35,9 @@ ZEROCOPY="$ROOT/native/gpu/zerocopy-capture"
 OUTPUT="${SWAYRTC_OUTPUT:-HEADLESS-1}"
 NATIVE="$ROOT/native/target/release/swayrtc-capture"
 PROBE="$ROOT/native/target/release/swayrtc-probe"
+# How long the planner probe may take before it is given up on. A hung
+# probe must not wedge capture startup silently (audit group F, C-1).
+PROBE_TIMEOUT="${SWAYRTC_PROBE_TIMEOUT:-5}"
 FPS="${SWAYRTC_FPS:-60}"
 BITRATE="${SWAYRTC_BITRATE:-6M}"
 QP="${SWAYRTC_QP:-24}"
@@ -62,6 +65,18 @@ dry_run() {
 PLAN_STRATEGY="" PLAN_ENCODER="" PLAN_CAPTURE_DEVICE="" PLAN_ENCODE_DEVICE=""
 if [ "$REQUESTED" = "auto" ]; then
   if [ -x "$PROBE" ]; then
+    # Bound the probe with timeout(1): a hung probe used to block this
+    # process substitution forever, with its stderr discarded, so capture
+    # wedged without a word (audit group F, C-1). On timeout or failure
+    # the plan stays empty and the native capture plans for itself, but
+    # the reason is said out loud on stderr.
+    PLAN_ENV="$(timeout "$PROBE_TIMEOUT" "$PROBE" --format env 2>/dev/null)"
+    PROBE_STATUS=$?
+    if [ "$PROBE_STATUS" -eq 124 ]; then
+      echo "capture-sway: swayrtc-probe timed out after ${PROBE_TIMEOUT}s; continuing without a plan" >&2
+    elif [ "$PROBE_STATUS" -ne 0 ]; then
+      echo "capture-sway: swayrtc-probe exited with status $PROBE_STATUS; continuing without a plan" >&2
+    fi
     while IFS='=' read -r k v; do
       case "$k" in
         SWAYRTC_PLAN_STRATEGY) PLAN_STRATEGY="$v" ;;
@@ -69,7 +84,7 @@ if [ "$REQUESTED" = "auto" ]; then
         SWAYRTC_PLAN_CAPTURE_DEVICE) PLAN_CAPTURE_DEVICE="$v" ;;
         SWAYRTC_PLAN_ENCODE_DEVICE) PLAN_ENCODE_DEVICE="$v" ;;
       esac
-    done < <("$PROBE" --format env 2>/dev/null)
+    done <<< "$PLAN_ENV"
     echo "capture-sway: auto plan: ${PLAN_STRATEGY:-unknown} (encoder: ${PLAN_ENCODER:-unknown})" >&2
   else
     echo "capture-sway: auto plan: unavailable (swayrtc-probe not built); native capture will plan" >&2
@@ -116,12 +131,20 @@ fi
 ENCODER="$REQUESTED"
 [ "$ENCODER" = "auto" ] && ENCODER="x264"
 if [ "$ENCODER" = "qsv" ]; then
-  run_gated bash -c "wf-recorder -y -o \"$OUTPUT\" -D -c rawvideo -x nv12 -m rawvideo -f /dev/stdout 2>/dev/null |
-    ffmpeg -nostdin -y -hide_banner -loglevel error -filter_threads 1 -threads 1 \
-      -init_hw_device vaapi=qs:${SWAYRTC_VA_DEVICE:-/dev/dri/renderD128} -filter_hw_device qs \
-      -f rawvideo -pixel_format nv12 -video_size 1920x1080 -framerate $FPS -i pipe:0 \
-      -vf hwupload -c:v h264_vaapi -rc_mode CQP -qp $QP -async_depth 1 -profile:v constrained_baseline \
-      -bf 0 -g $GOP -maxrate $BITRATE -bufsize 1M -f h264 /dev/stdout"
+  # pipefail inside the inner shell: without it a wf-recorder failure was
+  # masked by ffmpeg exiting 0 on empty input. wf-recorder's stderr is
+  # deliberately NOT discarded: it inherits this script's stderr (the
+  # host's diagnostic channel), so a capture failure leaves its reason
+  # behind instead of a silent black stream (audit group F, C-2).
+  # shellcheck disable=SC2016 # $1..$6 expand in the inner shell, by design
+  run_gated bash -c 'set -o pipefail
+    wf-recorder -y -o "$1" -D -c rawvideo -x nv12 -m rawvideo -f /dev/stdout |
+      ffmpeg -nostdin -y -hide_banner -loglevel error -filter_threads 1 -threads 1 \
+        -init_hw_device "vaapi=qs:$6" -filter_hw_device qs \
+        -f rawvideo -pixel_format nv12 -video_size 1920x1080 -framerate "$2" -i pipe:0 \
+        -vf hwupload -c:v h264_vaapi -rc_mode CQP -qp "$3" -async_depth 1 -profile:v constrained_baseline \
+        -bf 0 -g "$4" -maxrate "$5" -bufsize 1M -f h264 /dev/stdout' \
+    _ "$OUTPUT" "$FPS" "$QP" "$GOP" "$BITRATE" "${SWAYRTC_VA_DEVICE:-/dev/dri/renderD128}"
 fi
 exec wf-recorder -y -o "$OUTPUT" -c libx264 \
   -p preset=ultrafast -p tune=zerolatency -p profile=baseline \
