@@ -16,11 +16,11 @@ jobs:
           workspaces: native
       - name: Check shell script syntax
         run: |
-          for f in capture-sway.sh host-start.sh mock-capture.sh tools/*.sh; do
+          for f in capture-sway.sh host-start.sh mock-capture.sh tools/*.sh native/gpu/build.sh; do
             bash -n "$f"
           done
       - name: ShellCheck shell scripts
-        run: shellcheck capture-sway.sh host-start.sh mock-capture.sh tools/*.sh
+        run: shellcheck capture-sway.sh host-start.sh mock-capture.sh tools/*.sh native/gpu/build.sh
       - name: Cargo check (native)
         working-directory: native
         run: cargo check --all-targets
