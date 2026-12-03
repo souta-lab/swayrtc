@@ -27,7 +27,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use webrtc::{
-    api::{media_engine::MediaEngine, interceptor_registry::register_default_interceptors, API, APIBuilder},
+    api::{media_engine::MediaEngine, interceptor_registry::register_default_interceptors, setting_engine::SettingEngine, API, APIBuilder},
     stats::StatsReportType,
     ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
     interceptor::registry::Registry,
@@ -39,6 +39,7 @@ use webrtc::{
     rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
     track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
 };
+use webrtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 
 // ---------------------------------------------------------------------------
 // Logging.  Always-on lines are structured `key=value` on stderr (journald);
@@ -1513,10 +1514,21 @@ impl Host {
         let mut media = MediaEngine::default();
         media.register_default_codecs()?;
         let registry = register_default_interceptors(Registry::new(), &mut media)?;
+        // DTLS fix (SWAYRTC-DTLS-DIAG-2026-12-03 sec.5-1): webrtc-srtp 0.14.0
+        // panics (generic-array 32 vs 16) when SRTP_AEAD_AES_256_GCM is
+        // negotiated, because its AEAD cipher is Aes128Gcm-only. Exclude the
+        // 256-GCM profile on the host so no client can negotiate it.
+        let mut setting_engine = SettingEngine::default();
+        setting_engine.set_srtp_protection_profiles(vec![
+            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
+        ]);
         let api = Arc::new(
             APIBuilder::new()
                 .with_media_engine(media)
                 .with_interceptor_registry(registry)
+                .with_setting_engine(setting_engine)
                 .build(),
         );
         Ok(Self {
