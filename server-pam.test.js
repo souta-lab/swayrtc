@@ -108,3 +108,71 @@ test("nonzero pamtester exit returns 401 and counts toward lockout", async () =>
   }, preload);
   expect(stderr).toBe("");
 }, 10_000);
+
+test("hanging pamtester returns 503 via the timeout path and never counts toward lockout", async () => {
+  // Substitute pamtester with a process that stays alive and never reads
+  // stdin, and shrink only the server's 10s PAM timer so the test does not
+  // wait PAM_TIMEOUT_MS of real time. The log line still reports 10000 ms.
+  const preload = `
+    const spawn = Bun.spawn;
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, delay, ...rest) =>
+      realSetTimeout(fn, delay === 10_000 ? 50 : delay, ...rest);
+    Bun.spawn = (command, options) => spawn.call(Bun,
+      command[0] === "/usr/bin/pamtester"
+        ? [process.execPath, "-e", "setInterval(() => {}, 1000);"]
+        : command,
+      options,
+    );
+  `;
+  const attempts = LOGIN_MAX_FAILURES + 1;
+  const stderr = await withServer(async (login) => {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const response = await login();
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "Authentication unavailable" });
+    }
+  }, preload);
+
+  const lines = stderr.trimEnd().split("\n");
+  expect(lines).toHaveLength(attempts);
+  for (const line of lines) expect(line).toBe("[pam] timeout: pamtester exceeded 10000 ms");
+  expect(stderr).not.toContain(PASSWORD);
+}, 10_000);
+
+test("stdin failure returns 503 via the stdin path and never counts toward lockout", async () => {
+  // Hand the server a fake child whose stdin write throws synchronously, so
+  // pamAuthenticate takes its stdin infrastructure branch. Only the error
+  // name is logged for non-spawn failures, never the message or password.
+  const preload = `
+    const spawn = Bun.spawn;
+    Bun.spawn = (command, options) => {
+      if (command[0] === "/usr/bin/pamtester") {
+        return {
+          stdin: {
+            write() { throw new TypeError("simulated stdin failure"); },
+            end() {},
+          },
+          exited: Promise.resolve(1),
+          exitCode: 1,
+          kill() {},
+        };
+      }
+      return spawn.call(Bun, command, options);
+    };
+  `;
+  const attempts = LOGIN_MAX_FAILURES + 1;
+  const stderr = await withServer(async (login) => {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const response = await login();
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({ error: "Authentication unavailable" });
+    }
+  }, preload);
+
+  const lines = stderr.trimEnd().split("\n");
+  expect(lines).toHaveLength(attempts);
+  for (const line of lines) expect(line).toBe("[pam] stdin: TypeError");
+  expect(stderr).not.toContain(PASSWORD);
+  expect(stderr).not.toContain("simulated stdin failure");
+}, 10_000);
