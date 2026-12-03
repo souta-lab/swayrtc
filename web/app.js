@@ -519,9 +519,11 @@
     }
     els.policy.textContent = POLICY_LABEL[S.icePolicy];
     els.policyLive.textContent = POLICY_LABEL[S.icePolicy];
-    els.policyNote.textContent = S.icePolicy === "relay" && iceState.loaded && !iceState.turn
-      ? "No TURN credentials are available (/api/ice), so relay-only cannot succeed."
-      : POLICY_NOTE[S.icePolicy];
+    els.policyNote.textContent = S.icePolicy === "relay" && iceState.loaded && !iceState.turn && iceState.timedOut
+      ? "/api/ice timed out, so no TURN credentials could be fetched. Relay-only cannot succeed until the server responds."
+      : S.icePolicy === "relay" && iceState.loaded && !iceState.turn
+        ? "No TURN credentials are available (/api/ice), so relay-only cannot succeed."
+        : POLICY_NOTE[S.icePolicy];
   }
 
   function setIcePolicy(policy, { reconnect = true, announce = true } = {}) {

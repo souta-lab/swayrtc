@@ -166,6 +166,12 @@ describe("/api/ice fetch timeout (A-3)", () => {
     ]);
     expect(Array.isArray(servers)).toBe(true);
     expect(servers.length).toBeGreaterThan(0);
+
+    // The degraded cooldown serves the fallback without another fetch,
+    // so a sick server is not hammered on every reconnect attempt.
+    const callsAfterDegrade = calls.length;
+    await hook.load();
+    expect(calls.length).toBe(callsAfterDegrade);
   });
 
   test("fast /api/ice still loads normally and is not flagged timed out", async () => {
