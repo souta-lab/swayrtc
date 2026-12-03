@@ -116,7 +116,7 @@ fi
 ENCODER="$REQUESTED"
 [ "$ENCODER" = "auto" ] && ENCODER="x264"
 if [ "$ENCODER" = "qsv" ]; then
-  run_gated bash -c "wf-recorder -y -o "$OUTPUT" -D -c rawvideo -x nv12 -m rawvideo -f /dev/stdout 2>/dev/null |
+  run_gated bash -c "wf-recorder -y -o \"$OUTPUT\" -D -c rawvideo -x nv12 -m rawvideo -f /dev/stdout 2>/dev/null |
     ffmpeg -nostdin -y -hide_banner -loglevel error -filter_threads 1 -threads 1 \
       -init_hw_device vaapi=qs:${SWAYRTC_VA_DEVICE:-/dev/dri/renderD128} -filter_hw_device qs \
       -f rawvideo -pixel_format nv12 -video_size 1920x1080 -framerate $FPS -i pipe:0 \
