@@ -1359,6 +1359,15 @@
     state: (now = performance.now()) => frameStallState(now),
     watch: () => S.frameWatch,
     wc: () => S.wc,
+    arm: armWebCodecs,
+    attachCanvas: attachWebCodecsCanvas,
+    poke: (patch) => {
+      if (patch.frameWatch) Object.assign(S.frameWatch, patch.frameWatch);
+      if (patch.renderMode) S.renderMode = patch.renderMode;
+      if ("wc" in patch) S.wc = patch.wc;
+      if ("connectedAt" in patch) S.connectedAt = patch.connectedAt;
+      if ("pc" in patch) S.pc = patch.pc;
+    },
     constants: { FRAME_STALL_MS, FRAME_STALL_QUIET_MS, FRAME_WATCH_GRACE_MS, FRAME_MAX_RECOVERIES }
   };
 
