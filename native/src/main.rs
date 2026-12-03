@@ -10,7 +10,7 @@ mod input;
 ///        cached so a reconnecting viewer decodes video immediately.
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -58,6 +58,74 @@ macro_rules! log_info {
 }
 macro_rules! log_debug {
     ($($arg:tt)*) => {{ if debug_enabled() { eprintln!("[swayrtc-host][debug] +{:>7}ms {}", uptime_ms(), format!($($arg)*)); } }};
+}
+
+// ---------------------------------------------------------------------------
+// Panic isolation (SWAYRTC-DTLS-DIAG-2026-12-03 sec.5-1, second half).
+//
+// The SRTP profile restriction in Host::new keeps the known trigger
+// (webrtc-srtp 0.14.0 Aes128Gcm-only cipher vs a 32-byte 256-GCM key) from
+// being negotiated, but it is not isolation: any future panic inside the
+// WebRTC stack must not be able to take the host down with it.  Two layers:
+//
+// 1. Panics inside webrtc's own spawned tasks (e.g. the per-PeerConnection
+//    operations loop that runs DTLS start -> SRTP session creation) are
+//    already task-contained by tokio: the task dies, the runtime and this
+//    process survive, and the peer becomes a zombie that never reaches
+//    Connected.  The zombie is reaped by the existing NEGOTIATION_TIMEOUT
+//    path in Host::handle_event, which closes the peer and returns the
+//    host to Idle.  install_panic_hook() makes those panics visible in
+//    the structured log (event=panic) instead of a bare stderr dump.
+// 2. Panics in futures polled by THIS process's main task (the signaling
+//    session loop) would unwind through main() and kill the whole host.
+//    Every message/event dispatch in run_session therefore goes through
+//    isolated(), which catches the unwind, and the host then fails the
+//    peer closed (close_peer + Idle + capture stop + reconnect) instead
+//    of dying.  PeerSession::discard applies the same wrapper to
+//    pc.close(), which libraries may drive into arbitrary transport code.
+// ---------------------------------------------------------------------------
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        log_info!(
+            "event=panic thread={} location={} message={}",
+            thread.name().unwrap_or("<unnamed>"),
+            location,
+            panic_message(info.payload())
+        );
+    }));
+}
+
+/// Runs `fut`, converting a panic during polling into `Err(message)`
+/// instead of letting it unwind through the caller.  The caller is
+/// responsible for restoring a known state afterwards (a panicked future
+/// may have been left half-completed).
+async fn isolated<T>(
+    scope: &'static str,
+    fut: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, String> {
+    match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            let message = panic_message(&*payload);
+            log_info!("event=panic.isolated scope={scope} message={message}");
+            Err(message)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -805,8 +873,18 @@ impl PeerSession {
                 pump.abort();
             }
         }
-        if tokio::time::timeout(Duration::from_secs(3), self.pc.close()).await.is_err() {
-            log_info!("event=peer.close_timeout gen={} reason={reason}", self.gen);
+        // pc.close() drives library transport teardown; isolate it so a
+        // panic there cannot unwind into whichever host task is discarding
+        // this peer (often the main session loop).
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            isolated("peer.close", self.pc.close()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => log_info!("event=peer.close_panic gen={} reason={reason}", self.gen),
+            Err(_) => log_info!("event=peer.close_timeout gen={} reason={reason}", self.gen),
         }
     }
 }
@@ -1820,6 +1898,20 @@ impl Host {
         self.schedule_capture_stop(reason);
     }
 
+    /// Fail-closed recovery after isolated() caught a panic in message or
+    /// event handling: the peer that was being driven may be in any
+    /// half-negotiated state, so drop it entirely, return to Idle, and ask
+    /// for a signaling reconnect so the viewer issues a fresh offer.
+    async fn on_panic_isolated(&mut self, scope: &'static str) {
+        log_info!("event=panic.recover scope={scope} gen={}", self.gen);
+        self.cancel_timers();
+        self.close_peer("panic_isolated").await;
+        self.pending_candidates.clear();
+        self.set_state(HostState::Idle);
+        self.schedule_capture_stop("panic_isolated");
+        self.reconnect_wanted = true;
+    }
+
     async fn on_signaling_down(&mut self, reason: &'static str) {
         log_info!("event=signaling.down reason={reason}");
         self.cancel_timers();
@@ -2125,7 +2217,14 @@ impl Host {
                 _ = shutdown.changed() => break SessionEnd::Shutdown,
                 message = stream.next() => {
                     match message {
-                        Some(Ok(Message::Text(raw))) => self.handle_message(raw.as_str()).await,
+                        Some(Ok(Message::Text(raw))) => {
+                            // A panic anywhere in offer/candidate handling
+                            // must not unwind the main task (that is the
+                            // whole host).  Isolate and fail the peer closed.
+                            if isolated("signaling_message", self.handle_message(raw.as_str())).await.is_err() {
+                                self.on_panic_isolated("signaling_message").await;
+                            }
+                        }
                         Some(Ok(Message::Close(frame))) => {
                             log_info!("event=signaling.close_frame code={:?}", frame.map(|f| f.code));
                             break SessionEnd::Closed("close_frame");
@@ -2140,7 +2239,9 @@ impl Host {
                 }
                 event = evt_rx.recv() => {
                     if let Some(event) = event {
-                        self.handle_event(event).await;
+                        if isolated("host_event", self.handle_event(event)).await.is_err() {
+                            self.on_panic_isolated("host_event").await;
+                        }
                     }
                 }
             }
@@ -2179,6 +2280,7 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_panic_hook();
     // Resolve the project root that holds .secrets/. Prefer SWAYRTC_ROOT, then
     // the compile time project directory, then the working directory. This keeps
     // binaries built elsewhere (CI / isolated builds) usable in place.
@@ -2304,4 +2406,42 @@ async fn main() -> Result<()> {
     host.shutdown().await;
     log_info!("event=host.exit");
     Ok(())
+}
+
+#[cfg(test)]
+mod panic_isolation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_passes_through_value() {
+        let value = isolated("test", async { 42 }).await;
+        assert_eq!(value, Ok(42));
+    }
+
+    #[tokio::test]
+    async fn isolated_catches_srtp_like_panic_and_work_continues() {
+        // Same shape as the webrtc-srtp generic-array panic (32 vs 16):
+        // the panic must surface as Err, not unwind the worker, and the
+        // runtime must keep serving subsequent futures afterwards.
+        let result: Result<(), String> = isolated("test", async {
+            panic!("assertion `left == right` failed, left: 32, right: 16");
+        })
+        .await;
+        let message = result.expect_err("panic must be converted to Err");
+        assert!(message.contains("left: 32"), "payload preserved: {message}");
+        let after = isolated("test", async { "alive" }).await;
+        assert_eq!(after, Ok("alive"));
+        let spawned = tokio::spawn(async { 7 }).await;
+        assert_eq!(spawned.expect("runtime still runs tasks"), 7);
+    }
+
+    #[test]
+    fn panic_message_extracts_str_and_string_payloads() {
+        let str_payload: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_message(&*str_payload), "boom");
+        let string_payload: Box<dyn std::any::Any + Send> = Box::new(String::from("bang"));
+        assert_eq!(panic_message(&*string_payload), "bang");
+        let other_payload: Box<dyn std::any::Any + Send> = Box::new(123_i32);
+        assert_eq!(panic_message(&*other_payload), "non-string panic payload");
+    }
 }
