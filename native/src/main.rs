@@ -1243,6 +1243,23 @@ async fn discover_public_ips(store: PublicIps) {
     }
 }
 
+/// Spawn `discover_public_ips` under `supervise_task` (audit C-12, extending
+/// the C-9 supervision from 56c3b3c).  The lock helpers inside the loop
+/// already recover from poisoning, but any other panic (STUN socket / parse
+/// path) used to kill the bare spawned task silently: the JoinHandle was
+/// discarded, so public-IP refresh stopped for the process lifetime while
+/// the host kept advertising a stale set.  Supervision respawns it; the
+/// store is shared, so a respawn resumes refreshing the same set.
+fn spawn_public_ip_discovery(
+    store: PublicIps,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(supervise_task("public_ip_discovery", shutdown, move || {
+        let store = store.clone();
+        tokio::spawn(discover_public_ips(store))
+    }))
+}
+
 fn is_non_routable_v4(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast()
 }
@@ -1529,14 +1546,31 @@ impl IceConfigCache {
 
     /// Warm the cache at startup (await) and refresh it periodically so the TURN
     /// credentials never expire under a long-lived peer.
-    fn spawn_maintenance(self: &Arc<Self>) {
+    ///
+    /// Supervised (audit C-12, extending the C-9 supervision from 56c3b3c):
+    /// the bare spawn used to discard the JoinHandle, so a panic inside
+    /// `refresh_now` (fetch / parse path) killed periodic refresh silently
+    /// and the TURN credentials expired under a long-lived host.
+    /// `supervise_task` respawns the loop on any exit; a respawn simply
+    /// waits out the next refresh interval, so no duplicate fetch storm.
+    /// One-shot spawns (`spawn_refresh` / `schedule_retry`) are deliberately
+    /// NOT supervised: supervise_task respawns on normal exit too, which
+    /// would turn a one-shot refresh into an infinite one — a lost one-shot
+    /// is recovered by this supervised periodic loop instead.
+    fn spawn_maintenance(
+        self: &Arc<Self>,
+        shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         let cache = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(ICE_CONFIG_REFRESH).await;
-                let _ = cache.refresh_now("periodic").await;
-            }
-        });
+        tokio::spawn(supervise_task("ice_maintenance", shutdown, move || {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(ICE_CONFIG_REFRESH).await;
+                    let _ = cache.refresh_now("periodic").await;
+                }
+            })
+        }))
     }
 }
 
@@ -2490,18 +2524,22 @@ async fn main() -> Result<()> {
     // tests have no NAT hairpin), an explicit address pins it, otherwise we
     // discover and refresh the set of egress addresses in the background.
     let public_ips: PublicIps = Arc::new(RwLock::new(Vec::new()));
-    match std::env::var("SWAYRTC_PUBLIC_IP").as_deref() {
-        Ok("off") | Ok("0") | Ok("none") => log_info!("event=public_ip.disabled"),
+    let public_ip_supervisor = match std::env::var("SWAYRTC_PUBLIC_IP").as_deref() {
+        Ok("off") | Ok("0") | Ok("none") => {
+            log_info!("event=public_ip.disabled");
+            None
+        }
         Ok(value) if value.parse::<Ipv4Addr>().is_ok() => {
             let ip: Ipv4Addr = value.parse().expect("checked above");
             note_public_ip(&public_ips, ip);
             log_info!("event=public_ip.configured ip={ip}");
+            None
         }
-        _ => {
-            let store = public_ips.clone();
-            tokio::spawn(discover_public_ips(store));
-        }
-    }
+        _ => Some(spawn_public_ip_discovery(
+            public_ips.clone(),
+            shutdown_rx.clone(),
+        )),
+    };
 
     // ICE servers: STUN always, Cloudflare TURN as a fallback from /api/ice.
     let ice = Arc::new(IceConfigCache::new(
@@ -2511,7 +2549,7 @@ async fn main() -> Result<()> {
     // Warm the cache before serving so the first peer is never STUN-only by
     // accident (a failure here only logs and falls back).
     let _ = ice.servers().await;
-    ice.spawn_maintenance();
+    let ice_supervisor = ice.spawn_maintenance(shutdown_rx.clone());
 
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<Event>();
     let (frames, _frames_rx) = broadcast::channel::<Arc<Frame>>(FRAME_CHANNEL_CAPACITY);
@@ -2608,6 +2646,10 @@ async fn main() -> Result<()> {
     }
 
     supervisor.abort();
+    if let Some(handle) = public_ip_supervisor {
+        handle.abort();
+    }
+    ice_supervisor.abort();
     host.shutdown().await;
     log_info!("event=host.exit");
     Ok(())
@@ -2710,6 +2752,36 @@ mod panic_isolation_tests {
             .await
             .expect("supervisor must exit on shutdown")
             .expect("supervisor task must not panic");
+    }
+
+    #[tokio::test]
+    async fn supervised_public_ip_discovery_exits_on_shutdown() {
+        // Audit C-12 wiring: the discovery supervisor must observe the
+        // shutdown watch and stop (aborting the in-flight discovery loop)
+        // instead of outliving the host loop.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let store: PublicIps = Arc::new(RwLock::new(Vec::new()));
+        let supervisor = spawn_public_ip_discovery(store, shutdown_rx);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), supervisor)
+            .await
+            .expect("discovery supervisor must exit on shutdown")
+            .expect("discovery supervisor task must not panic");
+    }
+
+    #[tokio::test]
+    async fn supervised_ice_maintenance_exits_on_shutdown() {
+        // Audit C-12 wiring: same shutdown contract for the ICE maintenance
+        // supervisor (its inner loop sleeps ICE_CONFIG_REFRESH first, so
+        // only the supervisor's shutdown arm can end it promptly).
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        let supervisor = cache.spawn_maintenance(shutdown_rx);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), supervisor)
+            .await
+            .expect("ice maintenance supervisor must exit on shutdown")
+            .expect("ice maintenance supervisor task must not panic");
     }
 
     #[test]
