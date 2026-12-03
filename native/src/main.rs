@@ -133,12 +133,25 @@ async fn isolated<T>(
 /// instead of unwinding the host).  Returns false when a panic was caught;
 /// the caller is responsible for discarding any half-updated state.
 fn isolated_sync(scope: &'static str, f: impl FnOnce()) -> bool {
+    isolated_sync_result(scope, f).is_ok()
+}
+
+/// Value-returning form of `isolated_sync`: runs `f` under `catch_unwind`
+/// and converts a panic into `Err(message)` instead of letting it unwind
+/// through the caller.  For synchronous initialization on the main task
+/// (e.g. `Host::new`) that `isolated()` cannot wrap because there is no
+/// future to poll.  The caller is responsible for discarding any
+/// half-completed work on the error path.
+fn isolated_sync_result<T>(
+    scope: &'static str,
+    f: impl FnOnce() -> T,
+) -> std::result::Result<T, String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(()) => true,
+        Ok(value) => Ok(value),
         Err(payload) => {
             let message = panic_message(&*payload);
             log_info!("event=panic.isolated_sync scope={scope} message={message}");
-            false
+            Err(message)
         }
     }
 }
@@ -1894,6 +1907,40 @@ impl Host {
         })
     }
 
+    /// Panic-isolated variant of `new` for the main-task startup path
+    /// (residual audit B-7).  `new` is synchronous webrtc-rs
+    /// initialization (codec registration, interceptor registry, API
+    /// build), so the async `isolated()` cannot wrap it — there is no
+    /// future to poll — but `catch_unwind` can.  A panic inside the
+    /// library initialization used to unwind through `main()` as a raw
+    /// panic; here it is converted into an ordinary startup error, so
+    /// startup fails cleanly (non-zero exit with the panic message in
+    /// the error chain) instead of unwinding.  Unlike the session-level
+    /// isolations there is no degraded mode to fall back to: without a
+    /// `Host` there is nothing to serve with, so failing startup is the
+    /// correct outcome.
+    fn new_isolated(
+        capture: CaptureManager,
+        evt_tx: mpsc::UnboundedSender<Event>,
+        public_ips: PublicIps,
+        ice: Arc<IceConfigCache>,
+    ) -> Result<Self> {
+        Self::from_caught_new(isolated_sync_result("host.new", move || {
+            Self::new(capture, evt_tx, public_ips, ice)
+        }))
+    }
+
+    /// Core of `new_isolated`, split out so tests can drive the panic
+    /// branch through the production conversion path.
+    fn from_caught_new(caught: std::result::Result<Result<Self>, String>) -> Result<Self> {
+        match caught {
+            Ok(result) => result,
+            Err(message) => Err(anyhow::anyhow!(
+                "host initialization panicked: {message}"
+            )),
+        }
+    }
+
     fn set_state(&mut self, next: HostState) {
         if self.state != next {
             log_info!("event=state from={} to={} gen={}", self.state, next, self.gen);
@@ -2652,7 +2699,10 @@ async fn main() -> Result<()> {
     let (frames, _frames_rx) = broadcast::channel::<Arc<Frame>>(FRAME_CHANNEL_CAPACITY);
     let gop = Arc::new(Mutex::new(GopCache::default()));
     let (capture, capture_desired) = CaptureManager::new(frames, gop);
-    let mut host = Host::new(capture.clone(), evt_tx, public_ips, ice)?;
+    // Isolated (audit B-7): a panic in the synchronous webrtc-rs
+    // initialization inside Host::new becomes a startup error via `?`,
+    // failing startup cleanly instead of unwinding through main().
+    let mut host = Host::new_isolated(capture.clone(), evt_tx, public_ips, ice)?;
     // Must outlive every CaptureManager clone; kills a stray group on panic/exit.
     let _capture_guard = CaptureKiller { capture: capture.clone() };
     // Warm start: bring the capture pipeline up before anyone connects, so the
@@ -2877,6 +2927,54 @@ mod panic_isolation_tests {
     fn isolated_sync_catches_panic_and_reports_false() {
         assert!(isolated_sync("test", || {}));
         assert!(!isolated_sync("test", || panic!("parser boom")));
+    }
+
+    #[test]
+    fn isolated_sync_result_passes_through_value_and_catches_panic() {
+        let value = isolated_sync_result("test", || 42);
+        assert_eq!(value, Ok(42));
+        let caught: std::result::Result<(), String> =
+            isolated_sync_result("test", || panic!("init boom"));
+        let message = caught.expect_err("panic must be converted to Err");
+        assert!(message.contains("init boom"), "payload preserved: {message}");
+    }
+
+    #[test]
+    fn host_new_panic_becomes_startup_error() {
+        // Audit B-7: a panic inside the synchronous Host::new
+        // initialization must surface as an ordinary startup error
+        // through the production conversion path, not unwind.
+        let caught = isolated_sync_result("test", || -> Result<Host> {
+            panic!("codec registration boom");
+        });
+        let err = Host::from_caught_new(caught)
+            .err()
+            .expect("panicked construction must fail startup");
+        assert!(
+            format!("{err:#}").contains("host initialization panicked"),
+            "error names the isolation: {err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("codec registration boom"),
+            "panic payload preserved: {err:#}"
+        );
+    }
+
+    #[test]
+    fn host_new_isolated_constructs_host() {
+        // The non-panic path must pass the real construction through
+        // unchanged (same wiring main() uses at startup).
+        let (frames, _frames_rx) = broadcast::channel::<Arc<Frame>>(FRAME_CHANNEL_CAPACITY);
+        let gop = Arc::new(Mutex::new(GopCache::default()));
+        let (capture, _capture_desired) = CaptureManager::new(frames, gop);
+        let (evt_tx, _evt_rx) = mpsc::unbounded_channel::<Event>();
+        let public_ips: PublicIps = Arc::new(RwLock::new(Vec::new()));
+        let ice = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        let host = Host::new_isolated(capture, evt_tx, public_ips, ice)
+            .expect("isolated construction must succeed");
+        assert!(host.state == HostState::Idle);
+        assert_eq!(host.gen, 0);
+        assert!(host.peer.is_none());
     }
 
     #[test]
