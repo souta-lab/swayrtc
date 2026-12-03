@@ -5,6 +5,7 @@
 <h1 align="center">SwayRTC</h1>
 
 <p align="center">
+  <a href="https://github.com/souta-lab/swayrtc/actions/workflows/ci.yml"><img src="https://github.com/souta-lab/swayrtc/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/runtime-Bun-black?logo=bun" alt="Runtime: Bun">
   <img src="https://img.shields.io/badge/host-Rust-orange?logo=rust" alt="Host: Rust">
