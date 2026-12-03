@@ -506,6 +506,7 @@ const turnKey: { id: string; secret: string } | undefined = (() => {
 let turnCached: IceServerConfig | null = null;
 let turnFetchedAt = 0;
 let turnLastAttempt = 0;
+let turnRefreshFailed = false;
 let turnInflight: Promise<IceServerConfig | null> | undefined;
 
 const fetchTurnCredentials = async (): Promise<IceServerConfig | null> => {
@@ -526,7 +527,12 @@ const fetchTurnCredentials = async (): Promise<IceServerConfig | null> => {
     }
     const body = (await response.json()) as { iceServers?: IceServerConfig };
     const servers = body?.iceServers;
-    if (!servers || !servers.urls || !servers.username || !servers.credential) return null;
+    if (!servers || !servers.urls || !servers.username || !servers.credential) {
+      // A malformed body is an upstream failure, not "TURN not configured":
+      // log it so it cannot masquerade as a missing key file in operations.
+      console.error("[ice] TURN credential response malformed: iceServers missing urls/username/credential");
+      return null;
+    }
     return { urls: servers.urls, username: servers.username, credential: servers.credential };
   } catch (error) {
     console.error("[ice] TURN credential error:", String(error).slice(0, 120));
@@ -534,18 +540,38 @@ const fetchTurnCredentials = async (): Promise<IceServerConfig | null> => {
   }
 };
 
-const iceServersPayload = async (): Promise<{ iceServers: IceServerConfig[]; turn: boolean; ttl: number }> => {
+const iceServersPayload = async (): Promise<{ iceServers: IceServerConfig[]; turn: boolean; ttl: number; degraded: boolean }> => {
   const now = Date.now();
   const half = (TURN_TTL_SECONDS * 1000) / 2;
   if (turnKey && now - turnFetchedAt > half && now - turnLastAttempt > 30_000) {
     turnLastAttempt = now;
     turnInflight ??= fetchTurnCredentials().finally(() => { turnInflight = undefined; });
     const fresh = await turnInflight;
-    if (fresh) { turnCached = fresh; turnFetchedAt = now; }
+    if (fresh) { turnCached = fresh; turnFetchedAt = now; turnRefreshFailed = false; }
+    else turnRefreshFailed = true;
   }
   const iceServers: IceServerConfig[] = [{ urls: STUN_URLS }];
-  if (turnCached) iceServers.push(turnCached);
-  return { iceServers, turn: !!turnCached, ttl: TURN_TTL_SECONDS };
+  let ttl = 0;
+  let degraded = false;
+  if (turnCached) {
+    // Claim only the credential's real remaining lifetime. Claiming a fresh
+    // TURN_TTL_SECONDS for an aging cache made clients trust credentials
+    // long past their expiry while refresh was failing (audit S-1).
+    const remaining = TURN_TTL_SECONDS - Math.floor((now - turnFetchedAt) / 1000);
+    if (remaining > 0) {
+      iceServers.push(turnCached);
+      ttl = remaining;
+      degraded = turnRefreshFailed;
+    } else {
+      // Expired credentials are worse than none: never serve them. The
+      // degraded flag separates "refresh is broken" from "not configured".
+      console.error("[ice] TURN credentials expired and refresh has not succeeded; serving STUN only");
+      degraded = true;
+    }
+  } else if (turnKey) {
+    degraded = turnRefreshFailed;
+  }
+  return { iceServers, turn: ttl > 0, ttl, degraded };
 };
 
 const send = (ws: ServerWebSocket<Peer> | undefined, packet: unknown) => {

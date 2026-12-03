@@ -362,7 +362,7 @@
   // the server can mint them. A failed lookup degrades to STUN-only instead of
   // breaking the viewer.
   let icePromise = null;
-  const iceState = { loaded: false, turn: null, degraded: false, timedOut: false, at: 0, expiresAt: 0 };
+  const iceState = { loaded: false, turn: null, degraded: false, stale: false, timedOut: false, at: 0, expiresAt: 0 };
   // A hung /api/ice must not wedge startPeer in "Negotiating" forever
   // (audit A-3): bound every lookup, then degrade to STUN-only visibly.
   // `window.__swayrtcIceTimeoutMs` (set before app.js runs) overrides the
@@ -434,6 +434,10 @@
         iceState.loaded = true;
         iceState.turn = !!data.turn;
         iceState.degraded = false;
+        // Server-side degradation: TURN is configured but its credential
+        // refresh is failing, so the served credential is aging (its ttl in
+        // this payload is the real remaining lifetime, not a fresh grant).
+        iceState.stale = !!data.degraded;
         iceState.timedOut = false;
         iceState.at = Date.now();
         const ttlMs = Number(data.ttl) > 0 ? Number(data.ttl) * 1000 : 0;
@@ -446,6 +450,7 @@
         iceState.loaded = true;
         iceState.turn = false;
         iceState.degraded = true;
+        iceState.stale = false;
         iceState.timedOut = isTimeoutError(error);
         iceState.at = Date.now();
         icePromise = null; // let a later attempt retry after the cooldown
@@ -479,6 +484,7 @@
     if (inUse) { els.turn.textContent = "in use"; return; }
     if (!iceState.loaded) { els.turn.textContent = "—"; return; }
     if (iceState.degraded) { els.turn.textContent = "unavailable"; return; }
+    if (iceState.turn && iceState.stale) { els.turn.textContent = "stale"; return; }
     els.turn.textContent = iceState.turn ? "available" : "none";
   }
 
@@ -521,9 +527,11 @@
     els.policyLive.textContent = POLICY_LABEL[S.icePolicy];
     els.policyNote.textContent = S.icePolicy === "relay" && iceState.loaded && !iceState.turn && iceState.timedOut
       ? "/api/ice timed out, so no TURN credentials could be fetched. Relay-only cannot succeed until the server responds."
-      : S.icePolicy === "relay" && iceState.loaded && !iceState.turn
-        ? "No TURN credentials are available (/api/ice), so relay-only cannot succeed."
-        : POLICY_NOTE[S.icePolicy];
+      : S.icePolicy === "relay" && iceState.loaded && !iceState.turn && iceState.stale
+        ? "TURN is configured but the server cannot refresh its credential, so relay-only cannot succeed until the refresh recovers."
+        : S.icePolicy === "relay" && iceState.loaded && !iceState.turn
+          ? "No TURN credentials are available (/api/ice), so relay-only cannot succeed."
+          : POLICY_NOTE[S.icePolicy];
   }
 
   function setIcePolicy(policy, { reconnect = true, announce = true } = {}) {
@@ -543,6 +551,7 @@
     if (iceState.degraded && iceState.timedOut) return "/api/ice timed out, so no TURN credentials are available. Trying a direct path only.";
     if (activePolicy() === "relay") return "TURN relay: waiting for Cloudflare relay candidates.";
     if (activePolicy() === "direct") return "Direct only: STUN candidates, relay fallback disabled.";
+    if (iceState.turn && iceState.stale) return "Direct UDP preferred; the TURN credential is aging because the server cannot refresh it, and will be re-fetched before it expires.";
     return iceState.turn
       ? "Direct UDP preferred; Cloudflare TURN is the fallback."
       : "Direct UDP preferred; no TURN credentials are configured.";
