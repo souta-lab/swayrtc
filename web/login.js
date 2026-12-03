@@ -16,6 +16,23 @@
 
   const IDLE_LABEL = "Connect to desktop";
   const BUSY_LABEL = "Connecting…";
+  // A hung /api/login must not wedge the form in "Connecting…" forever
+  // (audit L-1): bound the request and surface the timeout. The bound sits
+  // above the server's own 10 s PAM timeout so a slow-but-alive sign-in is
+  // not cut off early. `window.__swayrtcLoginTimeoutMs` (set before
+  // login.js runs) overrides it, for diagnostics and tests.
+  const LOGIN_TIMEOUT_MS = typeof window !== "undefined" && Number(window.__swayrtcLoginTimeoutMs) > 0
+    ? Number(window.__swayrtcLoginTimeoutMs)
+    : 15000;
+
+  const timeoutSignal = (ms) => {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(ms);
+    }
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  };
   const MESSAGES = {
     400: "The sign-in request was malformed.",
     401: "Incorrect username or password.",
@@ -52,6 +69,7 @@
         headers: { "content-type": "application/json" },
         credentials: "same-origin",
         cache: "no-store",
+        signal: timeoutSignal(LOGIN_TIMEOUT_MS),
         body: JSON.stringify({ username: user, password: secret }),
       });
       if (response.ok) {
@@ -64,8 +82,12 @@
         password.focus();
         password.select();
       }
-    } catch {
-      showError("Cannot reach the SwayRTC server. Check your connection.");
+    } catch (error) {
+      if (error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+        showError("The sign-in request timed out. The server took too long to respond — try again.");
+      } else {
+        showError("Cannot reach the SwayRTC server. Check your connection.");
+      }
     } finally {
       setBusy(false);
     }

@@ -362,7 +362,25 @@
   // the server can mint them. A failed lookup degrades to STUN-only instead of
   // breaking the viewer.
   let icePromise = null;
-  const iceState = { loaded: false, turn: null, degraded: false, at: 0, expiresAt: 0 };
+  const iceState = { loaded: false, turn: null, degraded: false, timedOut: false, at: 0, expiresAt: 0 };
+  // A hung /api/ice must not wedge startPeer in "Negotiating" forever
+  // (audit A-3): bound every lookup, then degrade to STUN-only visibly.
+  // `window.__swayrtcIceTimeoutMs` (set before app.js runs) overrides the
+  // bound, for diagnostics and tests.
+  const ICE_FETCH_TIMEOUT_MS = Number(window.__swayrtcIceTimeoutMs) > 0
+    ? Number(window.__swayrtcIceTimeoutMs)
+    : 8000;
+
+  function timeoutSignal(ms) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      return AbortSignal.timeout(ms);
+    }
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
+  }
+
+  const isTimeoutError = (error) => !!error && (error.name === "TimeoutError" || error.name === "AbortError");
   // TURN credentials are short lived (the server mints them with a 6h TTL).
   // Refresh at half life so a session that reconnects much later never keeps
   // trying to allocate with a credential that already expired.
@@ -392,13 +410,14 @@
     icePromise = fetch("/api/ice", {
       headers: { accept: "application/json" },
       credentials: "same-origin",
-      cache: "no-store"
+      cache: "no-store",
+      signal: timeoutSignal(ICE_FETCH_TIMEOUT_MS)
     })
       .then((response) => {
         if (response.status === 401) {
           // The session cookie can still be settling right after login; retry once.
           return new Promise((resolve) => setTimeout(resolve, 700))
-            .then(() => fetch("/api/ice", { headers: { accept: "application/json" }, credentials: "same-origin", cache: "no-store" }))
+            .then(() => fetch("/api/ice", { headers: { accept: "application/json" }, credentials: "same-origin", cache: "no-store", signal: timeoutSignal(ICE_FETCH_TIMEOUT_MS) }))
             .then((retry) => {
               if (!retry.ok) throw new Error("HTTP " + retry.status);
               return retry.json();
@@ -415,6 +434,7 @@
         iceState.loaded = true;
         iceState.turn = !!data.turn;
         iceState.degraded = false;
+        iceState.timedOut = false;
         iceState.at = Date.now();
         const ttlMs = Number(data.ttl) > 0 ? Number(data.ttl) * 1000 : 0;
         iceState.expiresAt = ttlMs ? iceState.at + ttlMs * ICE_REFRESH_FRACTION : iceState.at + ICE_FALLBACK_TTL_MS;
@@ -426,11 +446,14 @@
         iceState.loaded = true;
         iceState.turn = false;
         iceState.degraded = true;
+        iceState.timedOut = isTimeoutError(error);
         iceState.at = Date.now();
         icePromise = null; // let a later attempt retry after the cooldown
         renderTurnRow();
         applyPolicyUi();
-        console.warn("ICE config unavailable, using STUN only:", String(error && error.message || error));
+        console.warn(iceState.timedOut
+          ? "ICE config timed out after " + ICE_FETCH_TIMEOUT_MS + " ms, using STUN only"
+          : "ICE config unavailable, using STUN only:", String(error && error.message || error));
         return ICE_SERVERS;
       });
     return icePromise;
@@ -487,6 +510,7 @@
   }
   syncRenderUi();
   window.__swayrtcRenderer = { mode: () => S.renderMode, set: (m) => setRenderMode(m), stats: () => (S.wc ? { drawn: S.wc.drawn, decodeDrawMs: S.wc.decodeDrawMs } : null) };
+  window.__swayrtcIce = { load: () => loadIceConfig(), state: () => ({ ...iceState }), timeoutMs: ICE_FETCH_TIMEOUT_MS };
 
   for (const button of document.querySelectorAll("[data-policy]")) {
       const active = button.dataset.policy === S.icePolicy;
@@ -514,6 +538,7 @@
   }
 
   function policyDetail() {
+    if (iceState.degraded && iceState.timedOut) return "/api/ice timed out, so no TURN credentials are available. Trying a direct path only.";
     if (activePolicy() === "relay") return "TURN relay: waiting for Cloudflare relay candidates.";
     if (activePolicy() === "direct") return "Direct only: STUN candidates, relay fallback disabled.";
     return iceState.turn
@@ -527,6 +552,9 @@
     }
     if (activePolicy() === "direct") {
       return "Direct-only is on, so no relay was offered. Switch PATH POLICY to TURN relay to use Cloudflare TURN.";
+    }
+    if (iceState.degraded && iceState.timedOut) {
+      return "Direct UDP failed and /api/ice timed out, so no relay was offered. Retry when the server responds in time.";
     }
     if (iceState.degraded) {
       return "Direct UDP failed and /api/ice could not be reached, so no relay was offered. Retry when the server can mint TURN credentials.";
