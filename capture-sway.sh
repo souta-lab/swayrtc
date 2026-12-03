@@ -59,7 +59,47 @@ FPS="${SWAYRTC_FPS:-60}"
 BITRATE="${SWAYRTC_BITRATE:-6M}"
 QP="${SWAYRTC_QP:-24}"
 GOP="${SWAYRTC_GOP:-$FPS}"
+# Validate the numeric encoder knobs before they are exported: every
+# consumer (the native capture's ffmpeg command, the wf-recorder
+# fallback below, the zero-copy C pipeline via atoi) takes these values
+# verbatim, so a bad one does not degrade capture, it kills it at
+# encoder startup (ffmpeg rejects a non-numeric framerate, a negative
+# -g, an unparsable maxrate) or silently changes its meaning (GOP=0 is
+# an infinite GOP to x264, not "default"). QP is bounded by the encoders
+# themselves: both h264_vaapi -qp and libx264 -crf accept only 0..51.
+# Anything invalid falls back to the default, out loud, in the same way
+# SWAYRTC_PROBE_TIMEOUT is handled above.
+positive_int() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 > 0 )); }
+qp_valid() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 <= 51 )); }
+bitrate_valid() {
+  local v="$1" n
+  [[ "$v" =~ ^[0-9]+(\.[0-9]+)?[kKmMgG]?$ ]] || return 1
+  n="${v%[kKmMgG]}"
+  awk -v n="$n" 'BEGIN { exit !(n > 0) }'
+}
+if ! positive_int "$FPS"; then
+  echo "capture-sway: invalid SWAYRTC_FPS '${SWAYRTC_FPS:-}'; using default 60" >&2
+  FPS=60
+fi
+if ! bitrate_valid "$BITRATE"; then
+  echo "capture-sway: invalid SWAYRTC_BITRATE '${SWAYRTC_BITRATE:-}'; using default 6M" >&2
+  BITRATE=6M
+fi
+if ! qp_valid "$QP"; then
+  echo "capture-sway: invalid SWAYRTC_QP '${SWAYRTC_QP:-}'; using default 24" >&2
+  QP=24
+fi
+# GOP is validated after FPS: its default is the (now validated) FPS.
+if ! positive_int "$GOP"; then
+  echo "capture-sway: invalid SWAYRTC_GOP '${SWAYRTC_GOP:-}'; using default $FPS" >&2
+  GOP="$FPS"
+fi
 REQUESTED="${SWAYRTC_ENCODER:-auto}"
+# Write the validated values back into the environment: the native
+# capture reads SWAYRTC_* itself, so exporting the raw environment
+# would hand it the unvalidated values (and, when a knob is unset, the
+# defaults above would never reach it at all).
+SWAYRTC_FPS="$FPS" SWAYRTC_BITRATE="$BITRATE" SWAYRTC_QP="$QP" SWAYRTC_GOP="$GOP"
 export SWAYRTC_FPS SWAYRTC_BITRATE SWAYRTC_QP SWAYRTC_GOP
 
 # /dev/dri is needed for VA-API; the systemd user manager starts without the

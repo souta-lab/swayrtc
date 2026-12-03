@@ -166,6 +166,126 @@ test("C-2: qsv fallback surfaces a wf-recorder failure (pipefail) and its stderr
   }
 }, 25000);
 
+// The numeric encoder knobs (SWAYRTC_FPS / BITRATE / QP / GOP) get the
+// same treatment as SWAYRTC_PROBE_TIMEOUT above: they are exported
+// verbatim to every consumer (the native capture's ffmpeg command, the
+// wf-recorder fallback, the zero-copy C pipeline), so an invalid value
+// must fall back to the default, out loud, instead of killing encoder
+// startup or silently changing meaning (GOP=0, QP outside 0..51).
+const KNOB_NATIVE =
+  "#!/bin/sh\necho \"knobs fps=$SWAYRTC_FPS bitrate=$SWAYRTC_BITRATE qp=$SWAYRTC_QP gop=$SWAYRTC_GOP\" >&2\nexit 0\n";
+
+test("knobs: invalid FPS/BITRATE/QP/GOP all fall back to the defaults, out loud", async () => {
+  const root = await setup({ native: KNOB_NATIVE });
+  try {
+    const { stderr, exitCode } = await runCapture(root, {
+      SWAYRTC_FPS: "abc",
+      SWAYRTC_BITRATE: "fast",
+      SWAYRTC_QP: "-3",
+      SWAYRTC_GOP: "0",
+    });
+    expect(exitCode).toBe(0);
+    expect(stderr).toContain("invalid SWAYRTC_FPS 'abc'; using default 60");
+    expect(stderr).toContain("invalid SWAYRTC_BITRATE 'fast'; using default 6M");
+    expect(stderr).toContain("invalid SWAYRTC_QP '-3'; using default 24");
+    expect(stderr).toContain("invalid SWAYRTC_GOP '0'; using default 60");
+    expect(stderr).toContain("knobs fps=60 bitrate=6M qp=24 gop=60");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("knobs: valid custom values pass through unchanged and unwarned", async () => {
+  const root = await setup({ native: KNOB_NATIVE });
+  try {
+    const { stderr, exitCode } = await runCapture(root, {
+      SWAYRTC_FPS: "30",
+      SWAYRTC_BITRATE: "10M",
+      SWAYRTC_QP: "20",
+      SWAYRTC_GOP: "15",
+    });
+    expect(exitCode).toBe(0);
+    expect(stderr).not.toContain("invalid SWAYRTC");
+    expect(stderr).toContain("knobs fps=30 bitrate=10M qp=20 gop=15");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("knobs: GOP falls back to the validated FPS, not the raw one", async () => {
+  const root = await setup({ native: KNOB_NATIVE });
+  try {
+    // GOP unset defaults to FPS; with FPS invalid both must end at 60,
+    // not at the raw "abc" the GOP default was first computed from.
+    const bad = await runCapture(root, { SWAYRTC_FPS: "abc" });
+    expect(bad.stderr).toContain("knobs fps=60 bitrate=6M qp=24 gop=60");
+    // An explicitly invalid GOP falls back to a valid custom FPS.
+    const custom = await runCapture(root, { SWAYRTC_FPS: "30", SWAYRTC_GOP: "abc" });
+    expect(custom.stderr).toContain("invalid SWAYRTC_GOP 'abc'; using default 30");
+    expect(custom.stderr).toContain("knobs fps=30 bitrate=6M qp=24 gop=30");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("knobs: QP boundaries 0 and 51 pass, 52 falls back", async () => {
+  const root = await setup({ native: KNOB_NATIVE });
+  try {
+    const zero = await runCapture(root, { SWAYRTC_QP: "0" });
+    expect(zero.stderr).not.toContain("invalid SWAYRTC_QP");
+    expect(zero.stderr).toContain("qp=0");
+    const max = await runCapture(root, { SWAYRTC_QP: "51" });
+    expect(max.stderr).not.toContain("invalid SWAYRTC_QP");
+    expect(max.stderr).toContain("qp=51");
+    const over = await runCapture(root, { SWAYRTC_QP: "52" });
+    expect(over.stderr).toContain("invalid SWAYRTC_QP '52'; using default 24");
+    expect(over.stderr).toContain("qp=24");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("knobs: BITRATE accepts ffmpeg suffixes and fractions, rejects zero and junk suffixes", async () => {
+  const root = await setup({ native: KNOB_NATIVE });
+  try {
+    const frac = await runCapture(root, { SWAYRTC_BITRATE: "6.5M" });
+    expect(frac.stderr).not.toContain("invalid SWAYRTC_BITRATE");
+    expect(frac.stderr).toContain("bitrate=6.5M");
+    const kilo = await runCapture(root, { SWAYRTC_BITRATE: "800k" });
+    expect(kilo.stderr).not.toContain("invalid SWAYRTC_BITRATE");
+    expect(kilo.stderr).toContain("bitrate=800k");
+    const zero = await runCapture(root, { SWAYRTC_BITRATE: "0" });
+    expect(zero.stderr).toContain("invalid SWAYRTC_BITRATE '0'; using default 6M");
+    expect(zero.stderr).toContain("bitrate=6M");
+    const junk = await runCapture(root, { SWAYRTC_BITRATE: "6X" });
+    expect(junk.stderr).toContain("invalid SWAYRTC_BITRATE '6X'; using default 6M");
+    expect(junk.stderr).toContain("bitrate=6M");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("knobs: the wf-recorder fallback receives the validated values", async () => {
+  const root = await setup({});
+  try {
+    const bin = join(root, "fakebin");
+    await mkdir(bin);
+    await writeExe(join(bin, "wf-recorder"), "#!/bin/sh\necho \"wf-args: $@\" >&2\nexit 0\n");
+    const { stderr, exitCode } = await runCapture(root, {
+      SWAYRTC_FPS: "abc",
+      SWAYRTC_BITRATE: "xyz",
+      PATH: `${bin}:${process.env.PATH}`,
+    });
+    expect(exitCode).toBe(0);
+    expect(stderr).toContain("invalid SWAYRTC_FPS 'abc'; using default 60");
+    expect(stderr).toContain("invalid SWAYRTC_BITRATE 'xyz'; using default 6M");
+    expect(stderr).toContain("keyint=60");
+    expect(stderr).toContain("-b 6M");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
 test("C-2: qsv fallback passes frames through when both sides succeed", async () => {
   const root = await setup({});
   try {
