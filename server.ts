@@ -10,7 +10,8 @@ import { join } from "node:path";
  *   pam_unix authenticates only the account the process itself runs as, so the
  *   service MUST run as ACCOUNT. Never run as root.
  * - Sessions: 32-byte crypto-random key, HttpOnly/SameSite=Strict cookie, 12h TTL.
- * - Never logs, returns, or forwards the password, and never exposes pamtester output.
+ * - Sends the password only to pamtester on stdin. Logs PAM infrastructure
+ *   failures without exposing the password or pamtester output.
  */
 
 type Role = "host" | "viewer";
@@ -317,37 +318,50 @@ const equalizeLoginTiming = async (started: number): Promise<void> => {
   if (elapsed < target) await sleep(target - elapsed);
 };
 
+type PamFailureReason = "spawn" | "stdin" | "timeout" | "error";
+type PamOutcome = "ok" | "fail" | "busy" | { kind: "infra"; reason: PamFailureReason };
+
+const pamInfrastructureFailure = (reason: PamFailureReason, detail: string, password: string): PamOutcome => {
+  const sanitized = detail.split(password).join("[redacted]")
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, 120);
+  console.error(`[pam] ${reason}: ${sanitized}`);
+  return { kind: "infra", reason };
+};
+
 /**
- * Authenticate via PAM. Never leaks pamtester's output, and never leaves a
- * child process behind: the child is always awaited (reaped), and killed if it
- * exceeds the timeout.
+ * Authenticate via PAM with both output streams ignored. Kill and reap the
+ * child on timeout or if authentication exits before the child does.
  */
-const pamAuthenticate = async (password: string): Promise<"ok" | "fail" | "busy"> => {
+const pamAuthenticate = async (password: string): Promise<PamOutcome> => {
   if (activeAuths >= MAX_CONCURRENT_AUTH) return "busy";
   activeAuths++;
   let child: ReturnType<typeof Bun.spawn> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let code: number | undefined;
+  let failureReason: PamFailureReason = "spawn";
   try {
     child = Bun.spawn(["/usr/bin/pamtester", "login", ACCOUNT, "authenticate"], {
       stdin: "pipe",
       stdout: "ignore",
       stderr: "ignore",
     });
-    try {
-      child.stdin.write(password + "\n");
-      child.stdin.end();
-    } catch {
-      return "fail";
-    }
+    failureReason = "stdin";
+    child.stdin.write(password + "\n");
+    child.stdin.end();
+    failureReason = "error";
     timer = setTimeout(() => {
       timedOut = true;
       try { child!.kill("SIGKILL"); } catch { /* already gone */ }
     }, PAM_TIMEOUT_MS);
-    const code = await child.exited;
-    return !timedOut && code === 0 ? "ok" : "fail";
-  } catch {
-    return "fail";
+    code = await child.exited;
+  } catch (error) {
+    if (!timedOut) {
+      // Only spawn errors are known to come from a call that received no password.
+      let detail = error instanceof Error ? error.name : "Unexpected exception";
+      if (failureReason === "spawn" && error instanceof Error) detail += `: ${error.message}`;
+      return pamInfrastructureFailure(failureReason, detail, password);
+    }
   } finally {
     if (timer) clearTimeout(timer);
     if (child && child.exitCode === null) {
@@ -357,6 +371,10 @@ const pamAuthenticate = async (password: string): Promise<"ok" | "fail" | "busy"
     }
     activeAuths--;
   }
+  if (timedOut) {
+    return pamInfrastructureFailure("timeout", `pamtester exceeded ${PAM_TIMEOUT_MS} ms`, password);
+  }
+  return code === 0 ? "ok" : "fail";
 };
 
 /* ------------------------------------------------------------------ */
@@ -391,7 +409,7 @@ const handleLogin = async (request: Request, server: ServerRef): Promise<Respons
     // Malformed payload: treat as a failed attempt without invoking PAM.
   }
 
-  let outcome: "ok" | "fail" | "busy" = "fail";
+  let outcome: PamOutcome = "fail";
   if (username === ACCOUNT && password.length > 0 && password.length <= MAX_PASSWORD_LEN) {
     outcome = await pamAuthenticate(password);
   }
@@ -399,6 +417,11 @@ const handleLogin = async (request: Request, server: ServerRef): Promise<Respons
 
   if (outcome === "busy") {
     return json(request, { error: "Authentication busy" }, 429, { "retry-after": "5" });
+  }
+
+  if (typeof outcome === "object" && outcome.kind === "infra") {
+    await equalizeLoginTiming(started);
+    return json(request, { error: "Authentication unavailable" }, 503);
   }
 
   if (outcome !== "ok") {
@@ -554,7 +577,7 @@ const send = (ws: ServerWebSocket<Peer> | undefined, packet: unknown) => {
 
 const state = () => ({ type: "status", host: !!host, viewer: !!viewer });
 
-Bun.serve<Peer>({
+const signalingServer = Bun.serve<Peer>({
   hostname: BIND,
   port: PORT,
   maxRequestBodySize: 64 * 1024,
@@ -654,5 +677,5 @@ Bun.serve<Peer>({
   },
 });
 
-console.log("SwayRTC signaling listening on http://" + BIND + ":" + PORT + " (loopback-only by default)");
+console.log("SwayRTC signaling listening on http://" + BIND + ":" + signalingServer.port + " (loopback-only by default)");
 console.log("Media never passes through this Bun server.");
