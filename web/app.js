@@ -50,6 +50,16 @@
   // down WebRTC on every jump between the remote screen and another tab.
   const BACKGROUND_PAUSE_MS = 60000;
   const IDLE_CHECK_MS = 15 * 1000;
+  // Frame-progress watchdog (audit A-1): ICE can stay "connected" while the
+  // picture freezes (decoder wedge, worker death, silent host stall). The
+  // watchdog compares the freshest presentation signal against the packet
+  // flow: frames stuck while packets still arrive means the local decode /
+  // paint path is wedged (short fuse); everything stuck is ambiguous with a
+  // static remote screen, so it gets a longer fuse and a bounded ladder.
+  const FRAME_STALL_MS = 4000;
+  const FRAME_STALL_QUIET_MS = 15000;
+  const FRAME_WATCH_GRACE_MS = 5000;
+  const FRAME_MAX_RECOVERIES = 3;
 
   const POLICY_LABEL = { all: "Auto", relay: "TURN relay", direct: "Direct only" };
   const POLICY_NOTE = {
@@ -97,7 +107,15 @@
     // samples can be lined up with the host's `frame.tx` log to split the total
     // latency into capture/encode, network, buffering and presentation.
     frameSamples: [],
-    frameProbe: 0
+    frameProbe: 0,
+    // Freshness bookkeeping for the frame-progress watchdog. All timestamps
+    // are performance.now() readings taken when the signal last advanced.
+    frameWatch: {
+      decoded: -1, decodedAt: 0,
+      packets: -1, packetsAt: 0,
+      presentedAt: 0,
+      recoveries: 0, lastRecoveryAt: 0, gaveUp: false
+    }
   };
 
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -195,7 +213,10 @@
     S.sigTimer = 0;
     S.peerSeq += 1;
     closePeer();
-    if (manual) S.attempts = 0;
+    if (manual) {
+      S.attempts = 0;
+      S.frameWatch.recoveries = 0; S.frameWatch.lastRecoveryAt = 0; S.frameWatch.gaveUp = false;
+    }
     if (S.ws) {
       S.ws.onopen = S.ws.onmessage = S.ws.onclose = S.ws.onerror = null;
       try { S.ws.close(); } catch { /* already gone */ }
@@ -655,6 +676,7 @@
     if (iceState === "connected" || iceState === "completed") {
       if (!S.connectedAt) {
         S.connectedAt = performance.now();
+        resetFrameWatch(S.connectedAt);
         startIdleWatch();
         S.attempts = 0;
         S.disconnectedAt = 0;
@@ -709,6 +731,7 @@
     S.disconnectedAt = 0;
     S.peerStartedAt = 0;
     S.framePrev = null;
+    resetFrameWatch(performance.now());
     S.iceLocal = 0;
     S.iceRemote = 0;
     S.iceErrors = 0;
@@ -835,9 +858,114 @@
       S.disconnectedAt = 0;
     }
 
+    // A recovery that worked earns a clean slate: if the presentation
+    // signal advanced after the last recovery, the ladder resets.
+    if (S.frameWatch.lastRecoveryAt) {
+      const fw0 = S.frameWatch;
+      const sigAt = S.renderMode === "webcodecs" ? (S.wc ? S.wc.drawnAt || 0 : 0) : Math.max(fw0.decodedAt, fw0.presentedAt);
+      if (sigAt > fw0.lastRecoveryAt) { fw0.recoveries = 0; fw0.lastRecoveryAt = 0; }
+    }
+
+    const stall = frameStallState(now);
+    if (stall) {
+      recoverFrameStall(stall, now);
+      return;
+    }
+
     if (S.connectedAt) {
       const total = Math.floor((now - S.connectedAt) / 1000);
       els.uptime.textContent = pad2(Math.floor(total / 60)) + ":" + pad2(total % 60);
+    }
+  }
+
+  // Re-baseline the freshness timestamps. Recovery bookkeeping is kept
+  // across automatic reconnects (it is what bounds the ladder); it resets
+  // when progress resumes after a recovery, or on a manual connect.
+  function resetFrameWatch(now) {
+    const fw = S.frameWatch;
+    fw.decoded = -1; fw.decodedAt = now;
+    fw.packets = -1; fw.packetsAt = now;
+    fw.presentedAt = now;
+    if (S.wc) { S.wc.drawnAt = now; S.wc.dead = false; }
+  }
+
+  // Decide whether the picture is frozen even though ICE is up. Returns
+  // { signal, ageMs, packetsFlowing } or null. Pure over S + S.wc so the
+  // test suite can drive it through window.__swayrtcFrameWatch.
+  function frameStallState(now) {
+    if (!S.connectedAt || !S.pc) return null;
+    const ice = S.pc.iceConnectionState;
+    if (ice !== "connected" && ice !== "completed") return null;
+    if (typeof document !== "undefined" && document.hidden) return null;
+    const fw = S.frameWatch;
+    if (fw.gaveUp) return null;
+    const sinceConnect = now - S.connectedAt;
+    if (sinceConnect < FRAME_WATCH_GRACE_MS) return null;
+    if (fw.lastRecoveryAt && now - fw.lastRecoveryAt < FRAME_WATCH_GRACE_MS) return null;
+
+    // Primary presentation signal depends on the renderer: in WebCodecs
+    // mode the element pipeline keeps decoding (and framesDecoded keeps
+    // advancing) even when the canvas is frozen, so only painted frames
+    // count. In element mode either decode or presentation progress is
+    // proof of life, so the fresher of the two is the signal.
+    let signal, signalAt;
+    if (S.renderMode === "webcodecs") {
+      const wc = S.wc;
+      if (wc && wc.dead) return { signal: "webcodecs-dead", ageMs: sinceConnect, packetsFlowing: now - fw.packetsAt < FRAME_STALL_MS };
+      signal = "webcodecs-drawn";
+      signalAt = wc ? wc.drawnAt || 0 : 0;
+      // No transform state at all (arm failed): nothing will ever paint.
+      if (!wc && sinceConnect > FRAME_STALL_QUIET_MS) {
+        return { signal, ageMs: sinceConnect, packetsFlowing: now - fw.packetsAt < FRAME_STALL_MS };
+      }
+      if (!wc) return null;
+    } else {
+      signal = "element-frames";
+      signalAt = Math.max(fw.decodedAt, fw.presentedAt);
+    }
+    const ageMs = now - signalAt;
+    const packetsFlowing = fw.packetsAt > 0 && now - fw.packetsAt < FRAME_STALL_MS;
+    if (packetsFlowing && ageMs > FRAME_STALL_MS) return { signal, ageMs, packetsFlowing };
+    if (!packetsFlowing && ageMs > FRAME_STALL_QUIET_MS && now - fw.packetsAt > FRAME_STALL_QUIET_MS) {
+      return { signal, ageMs, packetsFlowing };
+    }
+    return null;
+  }
+
+  // Bounded recovery ladder: WebCodecs stalls first fall back to the media
+  // element (fresh peer without the transform); anything else reconnects.
+  // After FRAME_MAX_RECOVERIES the watchdog surfaces the freeze and stops,
+  // so a legitimately static remote screen is not reconnected forever.
+  function recoverFrameStall(stall, now) {
+    const fw = S.frameWatch;
+    if (fw.recoveries >= FRAME_MAX_RECOVERIES) {
+      fw.gaveUp = true;
+      setStatus("Video stalled", "bad");
+      showOverlay({
+        headline: "Video stalled",
+        detail: "The connection is up but no new frames have arrived for " +
+          Math.round(stall.ageMs / 1000) + " s (" + stall.signal + "), and automatic recovery did not revive the picture.",
+        advice: "Reconnect manually; if the picture stays frozen, check the host agent.",
+        action: { label: "Reconnect", run: () => connect({ manual: true }) }
+      });
+      return;
+    }
+    fw.recoveries += 1;
+    fw.lastRecoveryAt = now;
+    // Re-baseline so the fresh peer gets a full stall window before the
+    // watchdog can fire again.
+    fw.decodedAt = now; fw.packetsAt = now; fw.presentedAt = now;
+    if (S.renderMode === "webcodecs") {
+      S.renderMode = "element";
+      syncRenderUi();
+      renderNote("Video stalled (" + stall.signal + ") — fell back to the media element renderer, reconnecting.");
+      setFooter("Frame stall detected · falling back to the media element renderer");
+      connect({ manual: true });
+    } else {
+      renderNote("Video stalled (" + stall.signal + ") — reconnecting.");
+      setFooter("Frame stall detected · reconnecting");
+      closePeer();
+      scheduleRetry("media");
     }
   }
 
@@ -896,7 +1024,18 @@
       return;
     }
     const channel = new MessageChannel();
-    const state = { pc, worker, channel, canvas: null, ctx: null, drawn: 0, decodeDrawMs: null };
+    const state = { pc, worker, channel, canvas: null, ctx: null, drawn: 0, decodeDrawMs: null, drawnAt: performance.now(), dead: false };
+    worker.onerror = (event) => {
+      // A crashed transform worker leaves the canvas frozen under a
+      // "connected" UI; mark it dead so the frame watchdog falls back to
+      // the media element instead of waiting out the stall window.
+      state.dead = true;
+      renderNote("Decoder worker crashed: " + String((event && event.message) || "error").slice(0, 80));
+    };
+    worker.onmessageerror = () => {
+      state.dead = true;
+      renderNote("Decoder worker message error");
+    };
     channel.port1.onmessage = (event) => {
       const msg = event.data || {};
       if (msg.type === "stats") {
@@ -914,23 +1053,33 @@
         // The worker's pump finished or threw: the canvas will not advance
         // again on this transform, so say so instead of leaving a frozen
         // frame under a "connected" UI.
+        state.dead = true;
         renderNote("Decoder stream ended (" + String(msg.reason || "done") + ")");
         return;
       }
       if (msg.type !== "frame" || !msg.frame) return;
-      if (!state.canvas) return;
       const frame = msg.frame;
-      const canvas = state.canvas;
-      if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-        canvas.width = frame.displayWidth;
-        canvas.height = frame.displayHeight;
+      // The transferred VideoFrame must be closed on every path (audit
+      // A-2): frames that arrive before the canvas is attached, a missing
+      // 2d context, and a throwing drawImage all used to leak it.
+      try {
+        if (!state.canvas || !state.ctx) return;
+        const canvas = state.canvas;
+        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+          canvas.width = frame.displayWidth;
+          canvas.height = frame.displayHeight;
+        }
+        const t0 = performance.now();
+        state.ctx.drawImage(frame, 0, 0);
+        state.decodeDrawMs = t0 ? performance.now() - t0 : null;
+        state.drawn += 1;
+        state.drawnAt = performance.now();
+        layoutWebCodecs();
+      } catch (err) {
+        renderNote("Frame paint failed: " + String(err && err.message || err).slice(0, 80));
+      } finally {
+        try { frame.close(); } catch { /* already closed */ }
       }
-      const t0 = performance.now();
-      state.ctx.drawImage(frame, 0, 0);
-      state.decodeDrawMs = t0 ? performance.now() - t0 : null;
-      frame.close();
-      state.drawn += 1;
-      layoutWebCodecs();
     };
     worker.postMessage({ port: channel.port2 }, [channel.port2]);
     try {
@@ -1077,6 +1226,13 @@
         }
       }
       S.framePrev = { frames, time: now };
+      // Feed the frame-progress watchdog: local-clock freshness of the
+      // decode counter and of the packet flow itself.
+      const fw = S.frameWatch;
+      const stamp = performance.now();
+      if (fw.decoded !== frames) { fw.decoded = frames; fw.decodedAt = stamp; }
+      const packets = inbound.packetsReceived;
+      if (packets != null && fw.packets !== packets) { fw.packets = packets; fw.packetsAt = stamp; }
       if (fps != null && Number.isFinite(fps)) els.fps.textContent = fps.toFixed(1);
 
       const codec = inbound.codecId ? byId.get(inbound.codecId) : null;
@@ -1161,6 +1317,7 @@
     if (!video || typeof video.requestVideoFrameCallback !== "function") return;
     const tick = (now, meta) => {
       if (!S.pc) return;
+      S.frameWatch.presentedAt = now;
       if (S.frameSamples.length < FRAME_SAMPLE_MAX) {
         S.frameSamples.push({
           now,
@@ -1197,6 +1354,13 @@
   }
   // Exposed for tools/latency-breakdown.mjs; harmless in production.
   window.__swayrtcPerf = { summary: frameProbeSummary, reset: () => { S.frameSamples.length = 0; } };
+  // Test hook for the frame-progress watchdog (audit A-1/A-2).
+  window.__swayrtcFrameWatch = {
+    state: (now = performance.now()) => frameStallState(now),
+    watch: () => S.frameWatch,
+    wc: () => S.wc,
+    constants: { FRAME_STALL_MS, FRAME_STALL_QUIET_MS, FRAME_WATCH_GRACE_MS, FRAME_MAX_RECOVERIES }
+  };
 
   function stopIdleWatch() {
     clearInterval(S.idleTimer);
@@ -2226,6 +2390,13 @@
   }
 
   els.screen.addEventListener("playing", () => hideOverlay());
+  // Media-element distress used to be invisible (audit A-1): surface it.
+  // The frame watchdog owns recovery; these only make the state visible.
+  els.screen.addEventListener("error", () => {
+    setFooter("Media element error" + (els.screen.error && els.screen.error.message ? ": " + els.screen.error.message : ""));
+  });
+  els.screen.addEventListener("stalled", () => setFooter("Media stalled · waiting for frames"));
+  els.screen.addEventListener("waiting", () => setFooter("Media waiting · buffering frames"));
   els.screen.addEventListener("click", () => {
     els.screen.focus({ preventScroll: true });
     if (els.screen.paused) els.screen.play().catch(() => {});
