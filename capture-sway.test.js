@@ -5,7 +5,9 @@ import { join } from "node:path";
 
 // Pins the audit group F fixes in capture-sway.sh:
 //   C-1: the swayrtc-probe consultation is bounded by a timeout, so a hung
-//        probe cannot wedge capture startup silently.
+//        probe cannot wedge capture startup silently. An invalid
+//        SWAYRTC_PROBE_TIMEOUT (non-numeric, zero, negative) must not
+//        defeat that bound: it falls back to the default, out loud.
 //   C-2: the qsv wf-recorder fallback runs with pipefail and preserves
 //        wf-recorder's stderr, so a capture failure is neither masked by
 //        ffmpeg's exit status nor stripped of its diagnostic.
@@ -78,6 +80,66 @@ test("C-1: a healthy swayrtc-probe still supplies the plan", async () => {
     const { stderr, exitCode } = await runCapture(root, {});
     expect(exitCode).toBe(0);
     expect(stderr).toContain("auto plan: cpu (encoder: x264)");
+    expect(stderr).toContain("fake-native-ran");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("C-1: a non-numeric SWAYRTC_PROBE_TIMEOUT falls back to the default and the probe still runs", async () => {
+  const root = await setup({
+    probe: "#!/bin/sh\nprintf 'SWAYRTC_PLAN_STRATEGY=cpu\\nSWAYRTC_PLAN_ENCODER=x264\\n'\n",
+    native: "#!/bin/sh\necho fake-native-ran >&2\nexit 0\n",
+  });
+  try {
+    const { stderr, exitCode } = await runCapture(root, { SWAYRTC_PROBE_TIMEOUT: "abc" });
+    expect(exitCode).toBe(0);
+    // Without validation, timeout(1) itself fails with status 125 and the
+    // script misreports that as the probe exiting with status 125.
+    expect(stderr).toContain("invalid SWAYRTC_PROBE_TIMEOUT 'abc'; using default 5s");
+    expect(stderr).not.toContain("exited with status 125");
+    expect(stderr).toContain("auto plan: cpu (encoder: x264)");
+    expect(stderr).toContain("fake-native-ran");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("C-1: a non-numeric SWAYRTC_PROBE_TIMEOUT still bounds a hung probe at the default", async () => {
+  const root = await setup({
+    probe: "#!/bin/sh\nsleep 30\n",
+    native: "#!/bin/sh\necho fake-native-ran >&2\nexit 0\n",
+  });
+  try {
+    const started = Date.now();
+    const { stderr, exitCode } = await runCapture(root, { SWAYRTC_PROBE_TIMEOUT: "abc" });
+    const elapsed = Date.now() - started;
+    expect(exitCode).toBe(0);
+    expect(elapsed).toBeLessThan(15000);
+    expect(stderr).toContain("invalid SWAYRTC_PROBE_TIMEOUT 'abc'; using default 5s");
+    expect(stderr).toContain("swayrtc-probe timed out after 5s");
+    expect(stderr).toContain("fake-native-ran");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 25000);
+
+test("C-1: SWAYRTC_PROBE_TIMEOUT=0 does not disable the probe bound", async () => {
+  const root = await setup({
+    probe: "#!/bin/sh\nsleep 30\n",
+    native: "#!/bin/sh\necho fake-native-ran >&2\nexit 0\n",
+  });
+  try {
+    const started = Date.now();
+    const { stderr, exitCode } = await runCapture(root, { SWAYRTC_PROBE_TIMEOUT: "0" });
+    const elapsed = Date.now() - started;
+    expect(exitCode).toBe(0);
+    // timeout(1) treats 0 as "no limit", so without validation this probe
+    // would hang capture startup for its full 30s sleep (and forever for
+    // a truly hung probe); the harness kill would fire at 20s instead.
+    expect(elapsed).toBeLessThan(15000);
+    expect(stderr).toContain("invalid SWAYRTC_PROBE_TIMEOUT '0'; using default 5s");
+    expect(stderr).toContain("swayrtc-probe timed out after 5s");
     expect(stderr).toContain("fake-native-ran");
   } finally {
     await rm(root, { recursive: true, force: true });

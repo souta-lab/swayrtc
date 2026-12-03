@@ -38,6 +38,23 @@ PROBE="$ROOT/native/target/release/swayrtc-probe"
 # How long the planner probe may take before it is given up on. A hung
 # probe must not wedge capture startup silently (audit group F, C-1).
 PROBE_TIMEOUT="${SWAYRTC_PROBE_TIMEOUT:-5}"
+# Validate the value before handing it to timeout(1): a non-numeric value
+# makes timeout itself fail with status 125, which the probe consultation
+# below would misreport as a probe failure (and timeout's own diagnostic
+# is discarded with the probe's stderr), while 0 disables the bound
+# entirely and silently undoes the C-1 fix. Anything that is not a
+# positive duration (number, optional fraction, optional s/m/h/d suffix)
+# falls back to the default, out loud.
+probe_timeout_valid() {
+  local v="$1" n
+  [[ "$v" =~ ^[0-9]+(\.[0-9]+)?[smhd]?$ ]] || return 1
+  n="${v%[smhd]}"
+  awk -v n="$n" 'BEGIN { exit !(n > 0) }'
+}
+if ! probe_timeout_valid "$PROBE_TIMEOUT"; then
+  echo "capture-sway: invalid SWAYRTC_PROBE_TIMEOUT '${SWAYRTC_PROBE_TIMEOUT:-}'; using default 5s" >&2
+  PROBE_TIMEOUT=5
+fi
 FPS="${SWAYRTC_FPS:-60}"
 BITRATE="${SWAYRTC_BITRATE:-6M}"
 QP="${SWAYRTC_QP:-24}"
