@@ -1478,6 +1478,47 @@ impl IceConfigCache {
         }
     }
 
+    /// Panic-isolated variant of `servers()` for callers polled by the
+    /// main task (residual audit B-6).  `servers()` drives the /api/ice
+    /// HTTP + chunked + JSON parse path inline; a panic there used to
+    /// unwind through `main()` at startup and kill the host before it
+    /// ever served.  On a caught panic this degrades to STUN-only —
+    /// the same fallback `refresh_now` installs on an ordinary fetch
+    /// error — and records `fetched_at`, so the next caller does not
+    /// immediately re-enter the panicking fetch on the same path; the
+    /// supervised periodic maintenance retries the fetch later.
+    async fn servers_isolated(self: &Arc<Self>) -> Vec<RTCIceServer> {
+        self.servers_or_stun_on_panic(self.servers()).await
+    }
+
+    /// Core of `servers_isolated`, split out so tests can drive the
+    /// panic branch with a panicking future through the production
+    /// fallback path.
+    async fn servers_or_stun_on_panic(
+        self: &Arc<Self>,
+        fut: impl std::future::Future<Output = Vec<RTCIceServer>>,
+    ) -> Vec<RTCIceServer> {
+        match isolated("ice.servers", fut).await {
+            Ok(servers) => servers,
+            Err(_) => self.stun_fallback().await,
+        }
+    }
+
+    /// Installs (when empty) and returns the STUN-only fallback list,
+    /// mirroring the error arms of `refresh_now`.
+    async fn stun_fallback(self: &Arc<Self>) -> Vec<RTCIceServer> {
+        let mut guard = self.inner.lock().await;
+        if guard.servers.is_empty() {
+            guard.servers = default_stun_servers();
+            guard.fetched_at = Some(Instant::now());
+        }
+        log_info!(
+            "event=ice.config_failed reason=panic_isolated fallback=stun_only servers={}",
+            guard.servers.len()
+        );
+        guard.servers.clone()
+    }
+
     fn spawn_refresh(self: &Arc<Self>, reason: &'static str) {
         let cache = self.clone();
         tokio::spawn(async move {
@@ -2135,7 +2176,7 @@ impl Host {
         // TURN credentials are fetched (and cached) per peer so the fallback
         // works after credential rotation; on any failure this degrades to the
         // cached list or STUN-only, never to a fatal error.
-        let ice_servers = self.ice.servers().await;
+        let ice_servers = self.ice.servers_isolated().await;
         let turn = ice_servers
             .iter()
             .any(|server| server.urls.iter().any(|url| url.starts_with("turn:") || url.starts_with("turns:")));
@@ -2547,8 +2588,10 @@ async fn main() -> Result<()> {
         token.clone(),
     ));
     // Warm the cache before serving so the first peer is never STUN-only by
-    // accident (a failure here only logs and falls back).
-    let _ = ice.servers().await;
+    // accident (a failure here only logs and falls back).  Isolated
+    // (audit B-6): a panic in the /api/ice parse path must degrade to
+    // STUN-only, not unwind through main() and kill startup.
+    let _ = ice.servers_isolated().await;
     let ice_supervisor = ice.spawn_maintenance(shutdown_rx.clone());
 
     let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<Event>();
@@ -2680,6 +2723,36 @@ mod panic_isolation_tests {
         assert_eq!(after, Ok("alive"));
         let spawned = tokio::spawn(async { 7 }).await;
         assert_eq!(spawned.expect("runtime still runs tasks"), 7);
+    }
+
+    #[tokio::test]
+    async fn ice_servers_panic_degrades_to_stun_only() {
+        // Audit B-6: a panic in the /api/ice fetch/parse path at startup
+        // must not unwind through main(); servers_isolated degrades to
+        // the STUN-only fallback instead.
+        let cache = Arc::new(IceConfigCache::new(
+            Some("http://127.0.0.1:9".to_string()),
+            "token".to_string(),
+        ));
+        let servers = cache
+            .servers_or_stun_on_panic(async {
+                panic!("ice parse boom");
+            })
+            .await;
+        assert_eq!(servers, default_stun_servers());
+        // The fallback is cached with a fetch timestamp, so the next
+        // caller serves STUN at once instead of re-entering the
+        // panicking fetch immediately.
+        let cached = cache.servers_isolated().await;
+        assert_eq!(cached, default_stun_servers());
+    }
+
+    #[tokio::test]
+    async fn ice_servers_isolated_passes_through_without_http_base() {
+        // No /api/ice base configured: servers_isolated returns the
+        // STUN list through the normal (non-panic) path.
+        let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        assert_eq!(cache.servers_isolated().await, default_stun_servers());
     }
 
     #[test]
