@@ -128,6 +128,21 @@ async fn isolated<T>(
     }
 }
 
+/// Synchronous counterpart of isolated() for panic-prone parsing code that
+/// runs inside a spawned task (where a panic would silently kill the task
+/// instead of unwinding the host).  Returns false when a panic was caught;
+/// the caller is responsible for discarding any half-updated state.
+fn isolated_sync(scope: &'static str, f: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(()) => true,
+        Err(payload) => {
+            let message = panic_message(&*payload);
+            log_info!("event=panic.isolated_sync scope={scope} message={message}");
+            false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tunables
 // ---------------------------------------------------------------------------
@@ -715,7 +730,16 @@ async fn capture_supervisor(mut desired: watch::Receiver<bool>, capture: Capture
                 read = stdout.read(&mut chunk) => {
                     match read {
                         Ok(0) => { stop_reason = "eof"; break; }
-                        Ok(n) => parser.feed(&chunk[..n], &sink),
+                        Ok(n) => {
+                            // The parser indexes capture-backend bytes; a
+                            // panic here would silently kill this supervisor
+                            // task and capture would never restart.  Isolate
+                            // it and let the normal reap/restart path run.
+                            if !isolated_sync("capture_parser", || parser.feed(&chunk[..n], &sink)) {
+                                stop_reason = "parser_panic";
+                                break;
+                            }
+                        }
                         Err(e) => {
                             log_info!("event=capture.read_error gen={gen} error={e}");
                             stop_reason = "read_error";
@@ -2215,7 +2239,15 @@ impl Host {
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break SessionEnd::Shutdown,
-                message = stream.next() => {
+                message = isolated("signaling_read", stream.next()) => {
+                    // The tungstenite read path parses untrusted signaling
+                    // bytes (frame headers, fragmentation, UTF-8) on this
+                    // task; a panic there is the same class as a panic in
+                    // handle_message and must not unwind the host either.
+                    let message = match message {
+                        Ok(message) => message,
+                        Err(_) => break SessionEnd::Closed("read_panic"),
+                    };
                     match message {
                         Some(Ok(Message::Text(raw))) => {
                             // A panic anywhere in offer/candidate handling
@@ -2368,11 +2400,17 @@ async fn main() -> Result<()> {
         let connected = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => None,
-            result = connect_signaling(&url, &token) => Some(result),
+            result = isolated("signaling_connect", connect_signaling(&url, &token)) => Some(result),
         };
         let Some(result) = connected else {
             log_info!("event=shutdown.during_connect");
             break;
+        };
+        // A panic inside the handshake parse is a failed connect attempt,
+        // not a reason to unwind main() and kill the host.
+        let result = match result {
+            Ok(inner) => inner,
+            Err(message) => Err(anyhow::anyhow!("signaling connect panicked: {message}")),
         };
         match result {
             Ok(ws) => {
@@ -2433,6 +2471,12 @@ mod panic_isolation_tests {
         assert_eq!(after, Ok("alive"));
         let spawned = tokio::spawn(async { 7 }).await;
         assert_eq!(spawned.expect("runtime still runs tasks"), 7);
+    }
+
+    #[test]
+    fn isolated_sync_catches_panic_and_reports_false() {
+        assert!(isolated_sync("test", || {}));
+        assert!(!isolated_sync("test", || panic!("parser boom")));
     }
 
     #[test]
