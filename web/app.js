@@ -910,6 +910,13 @@
         renderNote("Decoder error: " + String(msg.message || "").slice(0, 80));
         return;
       }
+      if (msg.type === "ended") {
+        // The worker's pump finished or threw: the canvas will not advance
+        // again on this transform, so say so instead of leaving a frozen
+        // frame under a "connected" UI.
+        renderNote("Decoder stream ended (" + String(msg.reason || "done") + ")");
+        return;
+      }
       if (msg.type !== "frame" || !msg.frame) return;
       if (!state.canvas) return;
       const frame = msg.frame;
