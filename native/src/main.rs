@@ -144,6 +144,104 @@ fn isolated_sync(scope: &'static str, f: impl FnOnce()) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Poison-tolerant locking (residual audit C-11/C-12).
+//
+// A std Mutex/RwLock is poisoned when a thread panics while holding it.
+// The locks in this file guard plain data (a Vec of public IPs, a HashMap
+// of button sequences) whose invariants survive such a panic: the worst
+// case is one partially-updated entry, never structural corruption.
+// Calling .unwrap() on the lock result inside WebRTC callbacks turned a
+// single poisoned lock into a permanently wedged peer: every subsequent
+// callback panicked at the same unwrap and the peer silently stopped
+// advertising candidates / forwarding input.  Recover the guard from the
+// poison error instead, log it once per acquisition, and keep serving.
+// ---------------------------------------------------------------------------
+fn lock_or_recover<'a, T>(
+    scope: &'static str,
+    result: std::result::Result<
+        std::sync::MutexGuard<'a, T>,
+        std::sync::PoisonError<std::sync::MutexGuard<'a, T>>,
+    >,
+) -> std::sync::MutexGuard<'a, T> {
+    match result {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log_info!("event=lock.poison_recovered scope={scope} kind=mutex");
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn read_or_recover<'a, T>(
+    scope: &'static str,
+    result: std::result::Result<
+        std::sync::RwLockReadGuard<'a, T>,
+        std::sync::PoisonError<std::sync::RwLockReadGuard<'a, T>>,
+    >,
+) -> std::sync::RwLockReadGuard<'a, T> {
+    match result {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log_info!("event=lock.poison_recovered scope={scope} kind=rwlock_read");
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn write_or_recover<'a, T>(
+    scope: &'static str,
+    result: std::result::Result<
+        std::sync::RwLockWriteGuard<'a, T>,
+        std::sync::PoisonError<std::sync::RwLockWriteGuard<'a, T>>,
+    >,
+) -> std::sync::RwLockWriteGuard<'a, T> {
+    match result {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log_info!("event=lock.poison_recovered scope={scope} kind=rwlock_write");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Supervisor for a long-lived spawned task (residual audit C-9): run
+/// `make()`, await its JoinHandle, and respawn it whenever it finishes —
+/// normally or by panic — unless shutdown was requested.  Without this,
+/// a panic in capture_supervisor ended capture for the rest of the
+/// process lifetime: the handle was only ever used for abort() at exit.
+async fn supervise_task(
+    scope: &'static str,
+    mut shutdown: watch::Receiver<bool>,
+    mut make: impl FnMut() -> tokio::task::JoinHandle<()>,
+) {
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let mut handle = make();
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                handle.abort();
+                return;
+            }
+            joined = &mut handle => {
+                match joined {
+                    Ok(()) => log_info!("event=supervisor.task_exited scope={scope} action=respawn"),
+                    Err(e) if e.is_panic() => log_info!("event=supervisor.task_panicked scope={scope} action=respawn error={e}"),
+                    Err(e) => log_info!("event=supervisor.task_failed scope={scope} action=respawn error={e}"),
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tunables
 // ---------------------------------------------------------------------------
 // Frames buffered between the capture sink and the live pump. Small on
@@ -1101,7 +1199,7 @@ async fn stun_public_ipv4_once(host: &str, port: u16) -> Option<Ipv4Addr> {
 pub type PublicIps = Arc<RwLock<Vec<(Ipv4Addr, Instant)>>>;
 
 fn note_public_ip(store: &PublicIps, ip: Ipv4Addr) {
-    let mut guard = store.write().unwrap();
+    let mut guard = write_or_recover("public_ips.note", store.write());
     if let Some(entry) = guard.iter_mut().find(|(a, _)| *a == ip) {
         entry.1 = Instant::now();
     } else {
@@ -1124,16 +1222,21 @@ async fn discover_public_ips(store: PublicIps) {
             let (host, port) = SERVERS[index % SERVERS.len()];
             index = index.wrapping_add(1);
             if let Some(ip) = stun_public_ipv4_once(host, port).await {
-                let known = store.read().unwrap().iter().any(|(a, _)| *a == ip);
+                let known = read_or_recover("public_ips.discover_read", store.read())
+                    .iter()
+                    .any(|(a, _)| *a == ip);
                 note_public_ip(&store, ip);
                 if !known {
-                    log_info!("event=public_ip.stun ip={ip} known_ips={}", store.read().unwrap().len());
+                    log_info!(
+                        "event=public_ip.stun ip={ip} known_ips={}",
+                        read_or_recover("public_ips.discover_len", store.read()).len()
+                    );
                 }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         {
-            let mut guard = store.write().unwrap();
+            let mut guard = write_or_recover("public_ips.retain", store.write());
             guard.retain(|(_, at)| at.elapsed() < Duration::from_secs(900));
         }
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -1565,6 +1668,12 @@ enum Event {
     DegradedExpired {
         epoch: u64,
     },
+    /// The frame pump for `gen` finished (or panicked) while the peer was
+    /// still Connected: video is frozen and no peer-state change will ever
+    /// recover it, so the host must reap the peer itself (audit C-10).
+    PumpDied {
+        gen: u64,
+    },
 }
 
 enum SessionEnd {
@@ -1843,6 +1952,16 @@ impl Host {
                 self.schedule_capture_stop("negotiation_timeout");
                 self.reconnect_wanted = true;
             }
+            Event::PumpDied { gen } => {
+                if gen != self.gen || self.state != HostState::Connected {
+                    return;
+                }
+                log_info!("event=pump.died gen={gen} action=reap_peer");
+                self.close_peer("pump_died").await;
+                self.set_state(HostState::Idle);
+                self.schedule_capture_stop("pump_died");
+                self.reconnect_wanted = true;
+            }
             Event::DegradedExpired { epoch } => {
                 if epoch != self.timer_epoch {
                     return;
@@ -1879,7 +1998,16 @@ impl Host {
                         Some(peer) => (peer.video.clone(), peer.cancel.clone()),
                         None => return,
                     };
-                    let handle = tokio::spawn(pump_frames(
+                    // Watch the pump (audit C-10): a panic inside
+                    // pump_frames used to freeze this peer's video
+                    // forever — the task died silently and no peer-state
+                    // change ever reaps a Connected peer.  The watchdog
+                    // owns the pump handle and reports PumpDied; the
+                    // watchdog handle is what PeerSession stores, so
+                    // discard() still waits for the pump to observe
+                    // cancellation (the watchdog returns right after).
+                    let pump_cancel = cancel.clone();
+                    let pump_handle = tokio::spawn(pump_frames(
                         gen,
                         video,
                         self.capture.frames.clone(),
@@ -1887,6 +2015,23 @@ impl Host {
                         cancel,
                         self.capture.stats.clone(),
                     ));
+                    let evt_tx = self.evt_tx.clone();
+                    let handle = tokio::spawn(async move {
+                        match pump_handle.await {
+                            Ok(()) => {
+                                if !pump_cancel.is_cancelled() {
+                                    log_info!("event=pump.exited gen={gen} action=report");
+                                    let _ = evt_tx.send(Event::PumpDied { gen });
+                                }
+                            }
+                            Err(e) => {
+                                if !pump_cancel.is_cancelled() {
+                                    log_info!("event=pump.panicked gen={gen} action=report error={e}");
+                                    let _ = evt_tx.send(Event::PumpDied { gen });
+                                }
+                            }
+                        }
+                    });
                     if let Some(peer) = self.peer.as_mut() {
                         peer.pump = Some(handle);
                     }
@@ -2013,9 +2158,10 @@ impl Host {
                 if let Some(candidate) = candidate {
                     if let Ok(data) = candidate.to_json() {
                         let text = data.candidate.clone();
-                        let seen: Vec<Ipv4Addr> = public_ips
-                            .read()
-                            .unwrap()
+                        // Poison here must not wedge candidate
+                        // advertisement for this peer: recover the guard
+                        // and advertise with the last known set (audit C-11).
+                        let seen: Vec<Ipv4Addr> = read_or_recover("public_ips.on_ice_candidate", public_ips.read())
                             .iter()
                             .map(|(ip, _)| *ip)
                             .collect();
@@ -2147,7 +2293,7 @@ impl Host {
                             }
                             let seq = value.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
                             let button = value.get("button").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let mut last = last_button_seq.lock().unwrap();
+                            let mut last = lock_or_recover("input.last_button_seq", last_button_seq.lock());
                             let entry = last.entry(button).or_insert(0);
                             if seq != 0 && seq <= *entry {
                                 return;
@@ -2378,7 +2524,28 @@ async fn main() -> Result<()> {
     // first viewer gets a frame immediately instead of paying the encoder and
     // GPU setup (measured as a ~0.5 s stall on the first frames).
     capture.start();
-    let supervisor = tokio::spawn(capture_supervisor(capture_desired, capture));
+    // Live supervision (audit C-9): capture_supervisor is itself a task, so
+    // a panic in it (spawn pre_exec, process handling, anything the parser
+    // isolation does not cover) used to end capture silently for the rest
+    // of the process lifetime — its JoinHandle was only used for abort()
+    // at exit.  supervise_task respawns it on any exit; the first run uses
+    // the original desired receiver, respawns subscribe afresh (the
+    // current wanted state is replayed by watch semantics).
+    let supervisor = {
+        let sup_capture = capture.clone();
+        let mut first_rx = Some(capture_desired);
+        tokio::spawn(supervise_task(
+            "capture_supervisor",
+            shutdown_rx.clone(),
+            move || {
+                let rx = match first_rx.take() {
+                    Some(rx) => rx,
+                    None => sup_capture.desired.subscribe(),
+                };
+                tokio::spawn(capture_supervisor(rx, sup_capture.clone()))
+            },
+        ))
+    };
 
     log_info!(
         "event=host.start pid={} url={url} debug={} viewer_grace_ms={} disconnected_grace_ms={} failed_grace_ms={}",
@@ -2477,6 +2644,72 @@ mod panic_isolation_tests {
     fn isolated_sync_catches_panic_and_reports_false() {
         assert!(isolated_sync("test", || {}));
         assert!(!isolated_sync("test", || panic!("parser boom")));
+    }
+
+    #[test]
+    fn poisoned_public_ips_lock_recovers_instead_of_wedging() {
+        // Poison the RwLock the way a panicking callback would, then prove
+        // the helpers used by on_ice_candidate / discover_public_ips keep
+        // serving the last known set instead of panicking (audit C-11).
+        let store: PublicIps = Arc::new(RwLock::new(Vec::new()));
+        note_public_ip(&store, Ipv4Addr::new(203, 0, 113, 7));
+        let poison_store = store.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = poison_store.write().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(store.read().is_err(), "lock must actually be poisoned");
+        let seen: Vec<Ipv4Addr> = read_or_recover("test", store.read())
+            .iter()
+            .map(|(ip, _)| *ip)
+            .collect();
+        assert_eq!(seen, vec![Ipv4Addr::new(203, 0, 113, 7)]);
+        note_public_ip(&store, Ipv4Addr::new(203, 0, 113, 8));
+        assert_eq!(read_or_recover("test", store.read()).len(), 2);
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_via_lock_or_recover() {
+        let map: Arc<Mutex<HashMap<u64, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+        let poison_map = map.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = poison_map.lock().unwrap();
+            panic!("poison the lock");
+        });
+        assert!(map.lock().is_err());
+        {
+            let mut guard = lock_or_recover("test", map.lock());
+            guard.insert(1, 42);
+        }
+        assert_eq!(lock_or_recover("test", map.lock()).get(&1), Some(&42));
+    }
+
+    #[tokio::test]
+    async fn supervise_task_respawns_a_panicking_task() {
+        // Audit C-9: the supervisor must come back after a panic, not die
+        // silently with capture stopped for the process lifetime.
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runs = Arc::new(AtomicU64::new(0));
+        let runs_in = runs.clone();
+        let supervisor = tokio::spawn(supervise_task("test", shutdown_rx, move || {
+            let runs = runs_in.clone();
+            tokio::spawn(async move {
+                if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("supervisor boom");
+                }
+            })
+        }));
+        // First run panics; a second run must be spawned by the supervisor.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runs.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(runs.load(Ordering::SeqCst) >= 2, "panicked task must be respawned");
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), supervisor)
+            .await
+            .expect("supervisor must exit on shutdown")
+            .expect("supervisor task must not panic");
     }
 
     #[test]
