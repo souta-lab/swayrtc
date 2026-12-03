@@ -1442,6 +1442,42 @@ struct IceConfigCache {
     retry_pending: AtomicBool,
 }
 
+/// RAII backstop for `IceConfigCache::retry_pending` (residual follow-up
+/// to audit C-12).  The one-shot retry task used to clear the flag with a
+/// bare `store(false)` partway through its body: any exit that skipped
+/// that store — a panic unwinding the task, or the task being aborted —
+/// left `retry_pending` set for the rest of the process lifetime, and
+/// `schedule_retry` early-returned forever after, so a transient TURN
+/// fetch failure was never retried again.  The guard makes clearing the
+/// flag a property of the task's lifetime instead of one statement:
+/// `release()` clears it on the normal path (before the retry refresh
+/// runs, so a failure inside that refresh can schedule the next retry),
+/// and `Drop` clears it on every other exit path.
+struct RetryPendingGuard {
+    cache: Arc<IceConfigCache>,
+    armed: bool,
+}
+
+impl RetryPendingGuard {
+    fn new(cache: Arc<IceConfigCache>) -> Self {
+        Self { cache, armed: true }
+    }
+
+    /// Clear the flag now and disarm the guard (normal path).
+    fn release(mut self) {
+        self.cache.retry_pending.store(false, Ordering::SeqCst);
+        self.armed = false;
+    }
+}
+
+impl Drop for RetryPendingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.retry_pending.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 #[derive(Default)]
 struct IceConfigState {
     servers: Vec<RTCIceServer>,
@@ -1522,7 +1558,11 @@ impl IceConfigCache {
     fn spawn_refresh(self: &Arc<Self>, reason: &'static str) {
         let cache = self.clone();
         tokio::spawn(async move {
-            let _ = cache.refresh_now(reason).await;
+            // One-shot: a panic in refresh_now (fetch / parse path) must
+            // not die silently with the task — isolated() logs it.  The
+            // lost refresh itself is recovered by the supervised periodic
+            // maintenance (see spawn_maintenance).
+            let _ = isolated("ice.spawn_refresh", cache.refresh_now(reason)).await;
         });
     }
 
@@ -1574,13 +1614,24 @@ impl IceConfigCache {
     /// TURN credentials are worth retrying soon after a transient failure; the
     /// flag keeps a burst of peer creations from queueing several retries.
     fn schedule_retry(self: &Arc<Self>) {
+        self.schedule_retry_with_delay(Duration::from_secs(60));
+    }
+
+    /// Body of `schedule_retry`, split out so tests can drive it with a
+    /// short delay.  The spawned task holds a `RetryPendingGuard` for its
+    /// whole lifetime: the flag is released just before the retry refresh
+    /// on the normal path, and the guard's `Drop` releases it on any
+    /// other exit (panic unwind, abort), so this one-shot can never wedge
+    /// `retry_pending` and suppress every future retry.
+    fn schedule_retry_with_delay(self: &Arc<Self>, delay: Duration) {
         if self.retry_pending.swap(true, Ordering::SeqCst) {
             return;
         }
         let cache = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            cache.retry_pending.store(false, Ordering::SeqCst);
+            let guard = RetryPendingGuard::new(cache.clone());
+            tokio::time::sleep(delay).await;
+            guard.release();
             let _ = cache.refresh_now("retry").await;
         });
     }
@@ -1597,7 +1648,10 @@ impl IceConfigCache {
     /// One-shot spawns (`spawn_refresh` / `schedule_retry`) are deliberately
     /// NOT supervised: supervise_task respawns on normal exit too, which
     /// would turn a one-shot refresh into an infinite one — a lost one-shot
-    /// is recovered by this supervised periodic loop instead.
+    /// is recovered by this supervised periodic loop instead.  The one
+    /// piece of state a one-shot owns, `retry_pending`, is instead guarded
+    /// by `RetryPendingGuard`, whose Drop releases the flag on any exit
+    /// path so a panicking retry cannot suppress all future retries.
     fn spawn_maintenance(
         self: &Arc<Self>,
         shutdown: watch::Receiver<bool>,
@@ -2753,6 +2807,70 @@ mod panic_isolation_tests {
         // STUN list through the normal (non-panic) path.
         let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
         assert_eq!(cache.servers_isolated().await, default_stun_servers());
+    }
+
+    #[tokio::test]
+    async fn retry_pending_guard_clears_flag_when_holder_task_panics() {
+        // The wedge this guards against: the one-shot retry task dies by
+        // panic before reaching its flag-clearing store, retry_pending
+        // stays set, and schedule_retry early-returns for the rest of
+        // the process lifetime.  The guard's Drop must clear the flag
+        // during the unwind instead.
+        let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        cache.retry_pending.store(true, Ordering::SeqCst);
+        let guard_cache = cache.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = RetryPendingGuard::new(guard_cache);
+            panic!("retry task boom");
+        });
+        let joined = handle.await;
+        assert!(joined.expect_err("task must panic").is_panic());
+        assert!(
+            !cache.retry_pending.load(Ordering::SeqCst),
+            "Drop must clear retry_pending even on panic unwind"
+        );
+    }
+
+    #[test]
+    fn retry_pending_guard_release_clears_flag() {
+        // Normal path: release() clears the flag immediately (the retry
+        // refresh runs with the flag already clear, so its own failure
+        // can schedule the next retry).
+        let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        cache.retry_pending.store(true, Ordering::SeqCst);
+        RetryPendingGuard::new(cache.clone()).release();
+        assert!(!cache.retry_pending.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn scheduled_retry_runs_clears_flag_and_can_reschedule() {
+        // End-to-end through the production spawn: the flag is set while
+        // the retry is pending, a duplicate schedule is a no-op, the
+        // retry refresh runs (no http base -> STUN fallback installed),
+        // the flag clears, and a later failure can schedule again.
+        let cache = Arc::new(IceConfigCache::new(None, "token".to_string()));
+        cache.schedule_retry_with_delay(Duration::from_millis(10));
+        assert!(cache.retry_pending.load(Ordering::SeqCst));
+        cache.schedule_retry_with_delay(Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.retry_pending.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !cache.retry_pending.load(Ordering::SeqCst),
+            "retry must run and clear the flag"
+        );
+        assert_eq!(cache.servers_isolated().await, default_stun_servers());
+        cache.schedule_retry_with_delay(Duration::from_millis(10));
+        assert!(
+            cache.retry_pending.load(Ordering::SeqCst),
+            "a later failure must be able to schedule a fresh retry"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.retry_pending.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!cache.retry_pending.load(Ordering::SeqCst));
     }
 
     #[test]
