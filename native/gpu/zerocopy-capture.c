@@ -30,6 +30,7 @@
 
 #include "proto/linux-dmabuf-client.h"
 #include "proto/screencopy-client.h"
+#include "env-knobs.h"
 
 #ifndef VA_FOURCC_GR88
 #define VA_FOURCC_GR88 VA_FOURCC('G', 'R', '8', '8')
@@ -261,7 +262,7 @@ static void setup_encoder(int w, int h, int qp, int gop, int kbps) {
     av_opt_set_int(enc->priv_data, "qp", qp, 0);
     // rc_max_rate / rc_buffer_size are AVCodecContext fields, not private
     // options; max_frame_size is the hard per-frame cap.
-    int vbv = getenv("SWAYRTC_VBV") ? atoi(getenv("SWAYRTC_VBV")) : 500000;
+    int vbv = swayrtc_env_knob("zerocopy-capture", "SWAYRTC_VBV", 500000, 1, INT_MAX);
     if (is_vbr) {
         // These are rejected outright in CQP mode ("Max frame size is invalid
         // in CQP rate control mode"), which used to make the encoder fail to
@@ -350,9 +351,12 @@ static void encode_surface(VASurfaceID src, int w, int h, int64_t pts) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (getenv("SWAYRTC_OUTPUT")) snprintf(want_output, sizeof(want_output), "%s", getenv("SWAYRTC_OUTPUT"));
-    int qp = getenv("SWAYRTC_QP") ? atoi(getenv("SWAYRTC_QP")) : 18;
-    int gop = getenv("SWAYRTC_GOP") ? atoi(getenv("SWAYRTC_GOP")) : 60;
-    int kbps = getenv("SWAYRTC_BITRATE_KBPS") ? atoi(getenv("SWAYRTC_BITRATE_KBPS")) : 20000;
+    // Validated reads (env-knobs.h): capture-sway.sh already validates
+    // QP/GOP before exporting them, but SWAYRTC_BITRATE_KBPS never passes
+    // through the shell, and this binary can be run without it.
+    int qp = swayrtc_env_knob("zerocopy-capture", "SWAYRTC_QP", 18, 0, 51);
+    int gop = swayrtc_env_knob("zerocopy-capture", "SWAYRTC_GOP", 60, 1, INT_MAX);
+    int kbps = swayrtc_env_knob("zerocopy-capture", "SWAYRTC_BITRATE_KBPS", 20000, 1, INT_MAX);
 
     display = wl_display_connect(NULL);
     if (!display) die("cannot connect to the Wayland display");

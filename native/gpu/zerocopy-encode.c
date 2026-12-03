@@ -35,6 +35,8 @@
 #define VA_FOURCC_GR88 VA_FOURCC('G', 'R', '8', '8')
 #endif
 
+#include "env-knobs.h"
+
 #define MAX_W 3840
 #define MAX_H 2160
 
@@ -254,9 +256,11 @@ static int recv_fd(int sock, int *w, int *h, unsigned *stride, unsigned *modifie
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     int sock = 0; // capture process hands fds over stdin
-    int qp = getenv("SWAYRTC_QP") ? atoi(getenv("SWAYRTC_QP")) : 24;
-    int gop = getenv("SWAYRTC_GOP") ? atoi(getenv("SWAYRTC_GOP")) : 60;
-    int kbps = getenv("SWAYRTC_BITRATE_KBPS") ? atoi(getenv("SWAYRTC_BITRATE_KBPS")) : 6000;
+    // Validated reads (env-knobs.h): SWAYRTC_BITRATE_KBPS never passes
+    // through capture-sway.sh, and this binary can be run without it.
+    int qp = swayrtc_env_knob("zerocopy-encode", "SWAYRTC_QP", 24, 0, 51);
+    int gop = swayrtc_env_knob("zerocopy-encode", "SWAYRTC_GOP", 60, 1, INT_MAX);
+    int kbps = swayrtc_env_knob("zerocopy-encode", "SWAYRTC_BITRATE_KBPS", 6000, 1, INT_MAX);
 
     // Device roles are parameters since the generalization work
     // (DESIGN.md section 2): the capture/convert device is the one whose

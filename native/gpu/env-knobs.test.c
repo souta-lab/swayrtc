@@ -1,0 +1,66 @@
+// Unit test for env-knobs.h: pins the invalid-value behaviour of the
+// zero-copy encoder knobs. Plain C, no VA/Wayland dependencies, so it
+// runs anywhere cc does:  cc -o env-knobs.test env-knobs.test.c && ./env-knobs.test
+// The invalid cases print the fallback diagnostic on stderr by design.
+#define _POSIX_C_SOURCE 200809L // setenv/unsetenv under -std=c11
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "env-knobs.h"
+
+static int failures = 0;
+
+static void check(const char *name, const char *raw, int fallback,
+                  int min, int max, int want) {
+    if (raw) setenv(name, raw, 1); else unsetenv(name);
+    int got = swayrtc_env_knob("env-knobs.test", name, fallback, min, max);
+    if (got != want) {
+        fprintf(stderr, "FAIL %s='%s' fallback=%d range=[%d,%d]: got %d, want %d\n",
+                name, raw ? raw : "(unset)", fallback, min, max, got, want);
+        failures++;
+    }
+}
+
+int main(void) {
+    // QP: range 0..51 (h264_vaapi -qp / libx264 -crf), fallback differs
+    // per binary; 24 here so a silent atoi 0 cannot masquerade as a pass.
+    check("SWAYRTC_QP", NULL, 24, 0, 51, 24);
+    check("SWAYRTC_QP", "0", 24, 0, 51, 0);    // boundary: deliberate QP 0 is valid
+    check("SWAYRTC_QP", "51", 24, 0, 51, 51);  // boundary: top of range
+    check("SWAYRTC_QP", "52", 24, 0, 51, 24);
+    check("SWAYRTC_QP", "abc", 24, 0, 51, 24); // atoi gave 0: looked like QP 0
+    check("SWAYRTC_QP", "-3", 24, 0, 51, 24);
+    check("SWAYRTC_QP", "24x", 24, 0, 51, 24); // atoi silently dropped the junk
+    check("SWAYRTC_QP", "", 24, 0, 51, 24);
+    check("SWAYRTC_QP", " 24", 24, 0, 51, 24);
+    check("SWAYRTC_QP", "99999999999999999999", 24, 0, 51, 24); // overflow
+
+    // GOP: positive only. 0 is an infinite GOP to the encoder, not a default.
+    check("SWAYRTC_GOP", NULL, 60, 1, 2147483647, 60);
+    check("SWAYRTC_GOP", "60", 60, 1, 2147483647, 60);
+    check("SWAYRTC_GOP", "1", 60, 1, 2147483647, 1);
+    check("SWAYRTC_GOP", "0", 60, 1, 2147483647, 60);
+    check("SWAYRTC_GOP", "-1", 60, 1, 2147483647, 60);
+    check("SWAYRTC_GOP", "abc", 60, 1, 2147483647, 60);
+
+    // BITRATE_KBPS: positive only; never passes through capture-sway.sh,
+    // so this C-side check is the only defence it has.
+    check("SWAYRTC_BITRATE_KBPS", NULL, 20000, 1, 2147483647, 20000);
+    check("SWAYRTC_BITRATE_KBPS", "20000", 20000, 1, 2147483647, 20000);
+    check("SWAYRTC_BITRATE_KBPS", "0", 20000, 1, 2147483647, 20000);
+    check("SWAYRTC_BITRATE_KBPS", "-5000", 20000, 1, 2147483647, 20000);
+    check("SWAYRTC_BITRATE_KBPS", "fast", 20000, 1, 2147483647, 20000);
+    check("SWAYRTC_BITRATE_KBPS", "6000kbps", 20000, 1, 2147483647, 20000);
+
+    // VBV (capture only): positive only; atoi("abc") gave a 0 buffer size.
+    check("SWAYRTC_VBV", NULL, 500000, 1, 2147483647, 500000);
+    check("SWAYRTC_VBV", "0", 500000, 1, 2147483647, 500000);
+    check("SWAYRTC_VBV", "abc", 500000, 1, 2147483647, 500000);
+
+    if (failures) {
+        fprintf(stderr, "env-knobs.test: %d failure(s)\n", failures);
+        return 1;
+    }
+    printf("env-knobs.test: PASS\n");
+    return 0;
+}
