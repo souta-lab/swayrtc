@@ -31,6 +31,7 @@
 #include "proto/linux-dmabuf-client.h"
 #include "proto/screencopy-client.h"
 #include "env-knobs.h"
+#include "output-select.h"
 
 #ifndef VA_FOURCC_GR88
 #define VA_FOURCC_GR88 VA_FOURCC('G', 'R', '8', '8')
@@ -41,8 +42,13 @@ static struct wl_registry *registry;
 static struct zwlr_screencopy_manager_v1 *screencopy;
 static struct zwp_linux_dmabuf_v1 *dmabuf;
 static struct wl_output *output;
-static char want_output[64] = "HEADLESS-1";
-static int output_found = 0;
+static char want_output[SWAYRTC_OUTPUT_NAME_LEN] = "HEADLESS-1";
+// Every bound wl_output is registered here with the name it advertises;
+// main() picks the one matching want_output (output-select.h). The slot
+// indices double as the name listener's user data, so they must outlive
+// the listeners — hence static storage alongside the selector.
+static struct swayrtc_output_selector output_selector;
+static int output_slots[SWAYRTC_OUTPUT_SELECT_MAX];
 
 static int frame_ready = 0, frame_failed = 0;
 static uint32_t dmabuf_format = 0, dmabuf_w = 0, dmabuf_h = 0;
@@ -90,7 +96,7 @@ static void on_output_mode(void *d, struct wl_output *o, uint32_t flags, int32_t
 static void on_output_done(void *d, struct wl_output *o) {}
 static void on_output_scale(void *d, struct wl_output *o, int32_t f) {}
 static void on_output_name(void *d, struct wl_output *o, const char *name) {
-    if (strcmp(name, want_output) == 0) output_found = 1;
+    swayrtc_output_selector_note_name(&output_selector, *(const int *)d, name);
 }
 static void on_output_description(void *d, struct wl_output *o, const char *desc) {}
 static const struct wl_output_listener output_listener = {
@@ -136,12 +142,26 @@ static void registry_global(void *d, struct wl_registry *r, uint32_t name, const
         dmabuf = wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, version < 3 ? version : 3);
         zwp_linux_dmabuf_v1_add_listener(dmabuf, &dmabuf_listener, NULL);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
-        struct wl_output *o = wl_registry_bind(r, name, &wl_output_interface, version < 4 ? version : 4);
-        wl_output_add_listener(o, &output_listener, NULL);
-        if (!output) output = o;
+        uint32_t bound = version < 4 ? version : 4;
+        struct wl_output *o = wl_registry_bind(r, name, &wl_output_interface, bound);
+        // The name event exists only since wl_output v4; an output
+        // bound below that can never be matched by name (see
+        // output-select.h for how main() treats that case).
+        int slot = swayrtc_output_selector_add(&output_selector, o, name, bound >= 4);
+        if (slot < 0) {
+            // More outputs than the selector holds: this one can never
+            // be picked, so don't keep it alive. If it was the wanted
+            // one, main() dies on the missing name, out loud.
+            wl_output_destroy(o);
+            return;
+        }
+        output_slots[slot] = slot;
+        wl_output_add_listener(o, &output_listener, &output_slots[slot]);
     }
 }
-static void registry_remove(void *d, struct wl_registry *r, uint32_t name) {}
+static void registry_remove(void *d, struct wl_registry *r, uint32_t name) {
+    swayrtc_output_selector_remove(&output_selector, name);
+}
 static const struct wl_registry_listener registry_listener = { registry_global, registry_remove };
 
 /* ------------------------------------------------------------------- gpu */
@@ -379,7 +399,30 @@ int main(int argc, char **argv) {
     wl_display_roundtrip(display);
     if (!screencopy) die("compositor lacks wlr-screencopy");
     if (!dmabuf) die("compositor lacks linux-dmabuf");
-    if (!output) die("no output");
+    // The two roundtrips above have delivered every output's name.
+    // Capture the output SWAYRTC_OUTPUT actually named; a name no
+    // output advertised (typo, wrong compositor, output unplugged)
+    // is fatal out loud instead of a silent capture of whichever
+    // output happened to be first.
+    output = (struct wl_output *)swayrtc_output_selector_pick(&output_selector, want_output);
+    if (!output && !swayrtc_output_selector_any_name_capable(&output_selector)) {
+        // wl_output v1-v3 compositors cannot report names at all, so
+        // the knob cannot be honoured; keep the pre-selector behaviour
+        // (first output) but say so, out loud.
+        output = (struct wl_output *)swayrtc_output_selector_first(&output_selector);
+        if (output)
+            fprintf(stderr, "zerocopy-capture: compositor reports no output names "
+                            "(wl_output < v4); SWAYRTC_OUTPUT='%s' cannot be honoured, "
+                            "capturing the first output\n", want_output);
+    }
+    if (!output) {
+        fprintf(stderr, "zerocopy-capture: no output named '%s' (SWAYRTC_OUTPUT); advertised:", want_output);
+        for (int i = 0; i < output_selector.count; i++)
+            if (output_selector.handles[i])
+                fprintf(stderr, " %s", output_selector.has_name[i] ? output_selector.names[i] : "(unnamed)");
+        fprintf(stderr, "\n");
+        exit(1);
+    }
 
     // Device roles are parameters since the generalization work
     // (DESIGN.md section 2): the capture/convert device is the one whose

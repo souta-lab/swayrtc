@@ -100,6 +100,8 @@ static inline const char *swayrtc_env_device(const char *prog,
 // fall back to the default, out loud. A well-formed but wrong name
 // (a typo for a real output) cannot be detected here: any string is
 // a plausible output name until the compositor's list arrives.
+// (Once it has, zerocopy-capture dies if no advertised name matches:
+// see output-select.h.)
 static inline void swayrtc_env_output_name(const char *prog, char *buf,
                                            size_t bufsz) {
     const char *raw = getenv("SWAYRTC_OUTPUT");
