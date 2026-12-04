@@ -45,6 +45,6 @@ jobs:
       - name: Install C build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc pkg-config libavcodec-dev libavutil-dev libva-dev libgbm-dev libdrm-dev libwayland-dev wayland-scanner
+          sudo apt-get install -y gcc pkg-config libavcodec-dev libavutil-dev libva-dev libgbm-dev libdrm-dev libwayland-dev libwayland-bin
       - name: Build the zero-copy C pipelines
         run: native/gpu/build.sh
