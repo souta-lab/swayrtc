@@ -9,6 +9,9 @@
 // now validates for itself via native/gpu/env-knobs.h; this test
 // compiles and runs the header's unit test, and statically pins that
 // both binaries route all three knobs through it (no atoi left).
+// q-hobby-repos-0075 extends the same treatment to capture's string knob
+// SWAYRTC_RC (only "vbr"/"cqp" valid; typos used to silently become VBR)
+// and to the SWAYRTC_TIMING flag (presence-only check made "0" mean on).
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -43,5 +46,19 @@ describe("zerocopy env knobs (C side)", () => {
   test("capture also validates SWAYRTC_VBV (was the last atoi in the file)", () => {
     const src = readFileSync(join(gpuDir, "zerocopy-capture.c"), "utf8");
     expect(src).toContain(`"SWAYRTC_VBV", 500000, 1, INT_MAX`);
+  });
+
+  test("capture validates the SWAYRTC_RC string knob (typos no longer silently mean VBR)", () => {
+    const src = readFileSync(join(gpuDir, "zerocopy-capture.c"), "utf8");
+    expect(src).toContain(`swayrtc_env_rc_is_cqp(`);
+    // The unvalidated direct read must not come back.
+    expect(src).not.toContain(`getenv("SWAYRTC_RC")`);
+  });
+
+  test("capture reads SWAYRTC_TIMING through the flag helper (\"0\" is off)", () => {
+    const src = readFileSync(join(gpuDir, "zerocopy-capture.c"), "utf8");
+    expect(src).toContain(`swayrtc_env_flag("SWAYRTC_TIMING")`);
+    // The presence-only check must not come back.
+    expect(src).not.toContain(`getenv("SWAYRTC_TIMING")`);
   });
 });

@@ -68,6 +68,15 @@ static int g_w, g_h;
 
 static double now_ms(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return ts.tv_sec*1000.0+ts.tv_nsec/1e6;}
 
+// SWAYRTC_TIMING, read once through the validated flag helper
+// (env-knobs.h): "0" and "" are off, anything else set is on. The old
+// presence check treated SWAYRTC_TIMING=0 as on.
+static int timing_on(void) {
+    static int cached = -1;
+    if (cached < 0) cached = swayrtc_env_flag("SWAYRTC_TIMING");
+    return cached;
+}
+
 static void die(const char *what) {
     fprintf(stderr, "zerocopy-capture: %s\n", what);
     exit(1);
@@ -256,8 +265,10 @@ static void setup_encoder(int w, int h, int qp, int gop, int kbps) {
     // one big change from occupying the uplink.
     // VBR by default: CQP gives the best quality but cannot bound a frame, and
     // an unbounded frame (measured 190 KB) occupies the uplink for ~250 ms.
-    const char *rc = getenv("SWAYRTC_RC") ? getenv("SWAYRTC_RC") : "vbr";
-    int is_vbr = strcmp(rc, "cqp") != 0;
+    // Validated string knob (env-knobs.h): only "vbr"/"cqp" are valid;
+    // a typo or unknown value falls back to vbr out loud on stderr
+    // instead of silently becoming VBR.
+    int is_vbr = !swayrtc_env_rc_is_cqp("zerocopy-capture");
     av_opt_set(enc->priv_data, "rc_mode", is_vbr ? "VBR" : "CQP", 0);
     av_opt_set_int(enc->priv_data, "qp", qp, 0);
     // rc_max_rate / rc_buffer_size are AVCodecContext fields, not private
@@ -295,7 +306,7 @@ static void drain(void) {
         // frame. An AUD right after the slices closes it immediately.
         static const unsigned char aud[6] = { 0, 0, 0, 1, 0x09, 0xf0 };
         fwrite(aud, 1, sizeof(aud), stdout);
-        if (getenv("SWAYRTC_TIMING")) {
+        if (timing_on()) {
             struct timespec ts;
             clock_gettime(CLOCK_REALTIME, &ts);
             fprintf(stderr, "packet ts=%lld size=%d\n",
@@ -340,7 +351,7 @@ static void encode_surface(VASurfaceID src, int w, int h, int64_t pts) {
     f->pts = pts;
     double t_send = now_ms();
     if (avcodec_send_frame(enc, f) >= 0) drain();
-    if (getenv("SWAYRTC_TIMING") && pts % 30 == 0) {
+    if (timing_on() && pts % 30 == 0) {
         fprintf(stderr, "enc: send->packet %.1f ms\n", now_ms() - t_send);
     }
     av_frame_free(&f);
@@ -438,7 +449,7 @@ int main(int argc, char **argv) {
                 vaDestroySurfaces(amd_dpy, &src, 1);
             }
             double t_enc = now_ms();
-            if (getenv("SWAYRTC_TIMING") && pts % 60 == 0) {
+            if (timing_on() && pts % 60 == 0) {
                 fprintf(stderr, "timing: info %.1f ready %.1f import %.1f encode %.1f total %.1f ms\n",
                         t_info - t0, t_ready - t_info, t_import - t_ready, t_enc - t_import, t_enc - t0);
             }

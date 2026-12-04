@@ -1,5 +1,6 @@
-// SwayRTC zero-copy pipelines: validated reading of the numeric encoder
-// knobs (SWAYRTC_QP / SWAYRTC_GOP / SWAYRTC_BITRATE_KBPS, SWAYRTC_VBV).
+// SwayRTC zero-copy pipelines: validated reading of the encoder knobs
+// (numeric: SWAYRTC_QP / SWAYRTC_GOP / SWAYRTC_BITRATE_KBPS, SWAYRTC_VBV;
+// string: SWAYRTC_RC; flag: SWAYRTC_TIMING).
 //
 // These used to be read with atoi(getenv(...)). atoi has no error channel:
 // a non-numeric value becomes 0, trailing junk is ignored ("24x" -> 24),
@@ -25,6 +26,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static inline int swayrtc_env_knob(const char *prog, const char *name,
                                    int fallback, int min, int max) {
@@ -46,6 +48,34 @@ static inline int swayrtc_env_knob(const char *prog, const char *name,
         return fallback;
     }
     return (int)v;
+}
+
+// SWAYRTC_RC is the string knob: exactly "vbr" (the default) or "cqp".
+// It used to be read as strcmp(rc, "cqp") != 0 -> VBR, so every typo,
+// uppercase variant ("CQP") and unknown value silently became VBR —
+// indistinguishable from a deliberate choice, and the operator who asked
+// for CQP got VBR with no sign anything was wrong. Same treatment as the
+// numeric knobs: anything that is not exactly one of the two valid values
+// falls back to the default, out loud on stderr. Returns 1 for CQP,
+// 0 for VBR (including the fallback).
+static inline int swayrtc_env_rc_is_cqp(const char *prog) {
+    const char *raw = getenv("SWAYRTC_RC");
+    if (!raw || strcmp(raw, "vbr") == 0) return 0;
+    if (strcmp(raw, "cqp") == 0) return 1;
+    fprintf(stderr, "%s: invalid SWAYRTC_RC '%s'; using default vbr\n",
+            prog, raw);
+    return 0;
+}
+
+// Boolean flag knobs (SWAYRTC_TIMING): enabled when set to a non-empty
+// value other than "0". The old presence check (getenv(...) != NULL)
+// treated SWAYRTC_TIMING=0 as enabled, so the obvious way to turn the
+// timing prints off in a script turned them on instead. "0" and ""
+// are off; any other value ("1", "yes", ...) is on.
+static inline int swayrtc_env_flag(const char *name) {
+    const char *raw = getenv(name);
+    if (!raw || raw[0] == '\0') return 0;
+    return strcmp(raw, "0") != 0;
 }
 
 #endif
