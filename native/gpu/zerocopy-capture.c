@@ -361,7 +361,9 @@ static void encode_surface(VASurfaceID src, int w, int h, int64_t pts) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (getenv("SWAYRTC_OUTPUT")) snprintf(want_output, sizeof(want_output), "%s", getenv("SWAYRTC_OUTPUT"));
+    // Validated read (env-knobs.h): an empty or over-long SWAYRTC_OUTPUT
+    // used to silently replace the default with a name no output has.
+    swayrtc_env_output_name("zerocopy-capture", want_output, sizeof(want_output));
     // Validated reads (env-knobs.h): capture-sway.sh already validates
     // QP/GOP before exporting them, but SWAYRTC_BITRATE_KBPS never passes
     // through the shell, and this binary can be run without it.
@@ -383,10 +385,10 @@ int main(int argc, char **argv) {
     // (DESIGN.md section 2): the capture/convert device is the one whose
     // VPP converts (the compositor renders there), the encode device owns
     // the H.264 encoder. Defaults are the reference machine's pair.
-    const char *cap_node = getenv("SWAYRTC_ZEROCOPY_CAPTURE_DEVICE");
-    const char *enc_node = getenv("SWAYRTC_ZEROCOPY_ENCODE_DEVICE");
-    amd_dpy = open_va(cap_node ? cap_node : "/dev/dri/renderD129", &amd_fd);
-    intel_dpy = open_va(enc_node ? enc_node : "/dev/dri/renderD128", &intel_fd);
+    const char *cap_node = swayrtc_env_device("zerocopy-capture", "SWAYRTC_ZEROCOPY_CAPTURE_DEVICE", "/dev/dri/renderD129");
+    const char *enc_node = swayrtc_env_device("zerocopy-capture", "SWAYRTC_ZEROCOPY_ENCODE_DEVICE", "/dev/dri/renderD128");
+    amd_dpy = open_va(cap_node, &amd_fd);
+    intel_dpy = open_va(enc_node, &intel_fd);
     if (!amd_dpy || !intel_dpy) die("cannot open both VA displays");
     amd_gbm = gbm_create_device(amd_fd);
     intel_gbm = gbm_create_device(intel_fd);

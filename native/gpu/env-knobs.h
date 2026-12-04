@@ -67,6 +67,51 @@ static inline int swayrtc_env_rc_is_cqp(const char *prog) {
     return 0;
 }
 
+// Device-node knobs (SWAYRTC_ZEROCOPY_CAPTURE_DEVICE /
+// SWAYRTC_ZEROCOPY_ENCODE_DEVICE): a path the caller supplies, with a
+// per-binary default render node. Unset means the default, as before.
+// An empty string used to be passed straight to open(), which failed,
+// and the binary then died with "cannot open both VA displays" — a
+// message that does not say which knob was wrong, or that a knob was
+// involved at all. Empty is structurally invalid (it names no device),
+// so it falls back to the default, out loud, like the numeric knobs.
+// A non-empty path that does not exist still fails at open()/die(),
+// which is loud and final; which of two real render nodes plays which
+// role cannot be checked here, since both open as valid VA displays.
+static inline const char *swayrtc_env_device(const char *prog,
+                                             const char *name,
+                                             const char *fallback) {
+    const char *raw = getenv(name);
+    if (!raw) return fallback;
+    if (raw[0] == '\0') {
+        fprintf(stderr, "%s: invalid %s ''; using default %s\n",
+                prog, name, fallback);
+        return fallback;
+    }
+    return raw;
+}
+
+// SWAYRTC_OUTPUT names the Wayland output to capture; buf arrives
+// holding the default ("HEADLESS-1") and keeps it when the knob is
+// unset. An empty value used to overwrite the default with "", which
+// matches no output name the compositor advertises, silently. A value
+// too long for buf was silently truncated by snprintf, also into a
+// name that matches nothing. Both are structurally invalid, so both
+// fall back to the default, out loud. A well-formed but wrong name
+// (a typo for a real output) cannot be detected here: any string is
+// a plausible output name until the compositor's list arrives.
+static inline void swayrtc_env_output_name(const char *prog, char *buf,
+                                           size_t bufsz) {
+    const char *raw = getenv("SWAYRTC_OUTPUT");
+    if (!raw) return;
+    if (raw[0] == '\0' || strlen(raw) >= bufsz) {
+        fprintf(stderr, "%s: invalid SWAYRTC_OUTPUT '%s'; using default %s\n",
+                prog, raw, buf);
+        return;
+    }
+    snprintf(buf, bufsz, "%s", raw);
+}
+
 // Boolean flag knobs (SWAYRTC_TIMING): enabled when set to a non-empty
 // value other than "0". The old presence check (getenv(...) != NULL)
 // treated SWAYRTC_TIMING=0 as enabled, so the obvious way to turn the

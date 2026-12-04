@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L // setenv/unsetenv under -std=c11
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "env-knobs.h"
 
@@ -27,6 +28,28 @@ static void check_rc(const char *raw, int want_cqp) {
     if (got != want_cqp) {
         fprintf(stderr, "FAIL SWAYRTC_RC='%s': got cqp=%d, want %d\n",
                 raw ? raw : "(unset)", got, want_cqp);
+        failures++;
+    }
+}
+
+static void check_device(const char *name, const char *raw,
+                         const char *fallback, const char *want) {
+    if (raw) setenv(name, raw, 1); else unsetenv(name);
+    const char *got = swayrtc_env_device("env-knobs.test", name, fallback);
+    if (strcmp(got, want) != 0) {
+        fprintf(stderr, "FAIL %s='%s' fallback=%s: got %s, want %s\n",
+                name, raw ? raw : "(unset)", fallback, got, want);
+        failures++;
+    }
+}
+
+static void check_output(const char *raw, const char *want) {
+    if (raw) setenv("SWAYRTC_OUTPUT", raw, 1); else unsetenv("SWAYRTC_OUTPUT");
+    char buf[64] = "HEADLESS-1";
+    swayrtc_env_output_name("env-knobs.test", buf, sizeof(buf));
+    if (strcmp(buf, want) != 0) {
+        fprintf(stderr, "FAIL SWAYRTC_OUTPUT='%s': got %s, want %s\n",
+                raw ? raw : "(unset)", buf, want);
         failures++;
     }
 }
@@ -98,6 +121,24 @@ int main(void) {
     check_flag("SWAYRTC_TIMING", "", 0);
     check_flag("SWAYRTC_TIMING", "1", 1);
     check_flag("SWAYRTC_TIMING", "yes", 1);
+
+    // Device nodes: unset and any non-empty path pass through; an empty
+    // string used to reach open() and die as an unnamed "cannot open
+    // both VA displays", so it now falls back to the default, loudly.
+    check_device("SWAYRTC_ZEROCOPY_CAPTURE_DEVICE", NULL, "/dev/dri/renderD129", "/dev/dri/renderD129");
+    check_device("SWAYRTC_ZEROCOPY_CAPTURE_DEVICE", "/dev/dri/renderD130", "/dev/dri/renderD129", "/dev/dri/renderD130");
+    check_device("SWAYRTC_ZEROCOPY_CAPTURE_DEVICE", "", "/dev/dri/renderD129", "/dev/dri/renderD129");
+    check_device("SWAYRTC_ZEROCOPY_ENCODE_DEVICE", NULL, "/dev/dri/renderD128", "/dev/dri/renderD128");
+    check_device("SWAYRTC_ZEROCOPY_ENCODE_DEVICE", "", "/dev/dri/renderD128", "/dev/dri/renderD128");
+
+    // SWAYRTC_OUTPUT: unset keeps the default, a real name is taken, an
+    // empty string (matched no output, silently) and an over-long name
+    // (snprintf silently truncated it into a non-name) fall back.
+    check_output(NULL, "HEADLESS-1");
+    check_output("HDMI-A-4", "HDMI-A-4");
+    check_output("", "HEADLESS-1");
+    check_output("AAAAAAAAAA" "AAAAAAAAAA" "AAAAAAAAAA" "AAAAAAAAAA"
+                 "AAAAAAAAAA" "AAAAAAAAAA" "AAAAAAAAAA", "HEADLESS-1"); // 70 chars > 63
 
     if (failures) {
         fprintf(stderr, "env-knobs.test: %d failure(s)\n", failures);
