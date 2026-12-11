@@ -11,7 +11,12 @@ futures-util = "0.3"
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.30"
-webrtc = "0.12"
+webrtc = "0.21"
+# Sans-I/O core under webrtc 0.21; direct dep for the types the async
+# layer does not re-export (Sample, codec parameters, stats entries).
+# Version-locked with webrtc.
+rtc = "0.21"
+async-trait = "0.1"
 # Native Wayland input injection (virtual keyboard / virtual pointer).
 # These are pure-Rust bindings: no libwayland / libxkbcommon link dependency.
 wayland-client = "0.31.15"
