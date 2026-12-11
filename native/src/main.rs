@@ -26,20 +26,29 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use webrtc::{
-    api::{media_engine::MediaEngine, interceptor_registry::register_default_interceptors, setting_engine::SettingEngine, API, APIBuilder},
-    stats::StatsReportType,
-    ice_transport::{ice_candidate::RTCIceCandidateInit, ice_server::RTCIceServer},
-    interceptor::registry::Registry,
-    media::Sample,
-    peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription, RTCPeerConnection,
-    },
-    rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
-    track::track_local::{track_local_static_sample::TrackLocalStaticSample, TrackLocal},
+// webrtc 0.21: async PeerConnection trait + event-handler trait over the
+// sans-I/O `rtc` core. Types the async layer does not re-export (Sample,
+// codec/encoding parameters, stats entries) come from `rtc` directly, the
+// same split upstream's own examples use; both crates are version-locked.
+use rtc::media::Sample;
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::media_engine::MediaEngine;
+use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
-use webrtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+use rtc::statistics::report::RTCStatsReportEntry;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::MediaStreamTrack;
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, Registry,
+    SettingEngine, SrtpProtectionProfile, StatsSelector,
+};
+use webrtc::rtp_transceiver::RtpSender;
 
 // ---------------------------------------------------------------------------
 // Logging.  Always-on lines are structured `key=value` on stderr (journald);
@@ -990,18 +999,20 @@ impl Cancel {
 
 struct PeerSession {
     gen: u64,
-    pc: Arc<RTCPeerConnection>,
+    pc: Arc<dyn PeerConnection>,
     video: Arc<TrackLocalStaticSample>,
+    /// SSRC chosen for the video track at creation; 0.21's write_sample
+    /// addresses samples by (ssrc, payload_type) explicitly.
+    video_ssrc: u32,
+    sender: Arc<dyn RtpSender>,
     cancel: Cancel,
     pump: Option<tokio::task::JoinHandle<()>>,
-    drain: tokio::task::JoinHandle<()>,
 }
 
 impl PeerSession {
     async fn discard(self, reason: &str) {
         log_info!("event=peer.discard gen={} reason={reason}", self.gen);
         self.cancel.cancel();
-        self.drain.abort();
         if let Some(mut pump) = self.pump {
             // Let the pump observe cancellation and log its final frame counts.
             if tokio::time::timeout(Duration::from_millis(500), &mut pump).await.is_err() {
@@ -1034,14 +1045,21 @@ fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-async fn write_frame(gen: u64, video: &TrackLocalStaticSample, frame: &Frame, stats: &CaptureStats) -> bool {
+async fn write_frame(
+    gen: u64,
+    video: &TrackLocalStaticSample,
+    ssrc: u32,
+    payload_type: u8,
+    frame: &Frame,
+    stats: &CaptureStats,
+) -> bool {
     let sample = Sample {
         data: frame.data.clone(),
         duration: frame.duration,
-        ..Default::default()
+        ..Sample::new(Instant::now())
     };
     let started = std::time::Instant::now();
-    let result = video.write_sample(&sample).await;
+    let result = video.write_sample(ssrc, payload_type, &sample, &[]).await;
     if std::env::var("SWAYRTC_DEBUG").as_deref() == Ok("1") {
         // One line per frame: everything needed to split capture/encode from
         // host dispatch. `age_ms` is how long the encoded frame sat in our
@@ -1070,6 +1088,8 @@ async fn write_frame(gen: u64, video: &TrackLocalStaticSample, frame: &Frame, st
 async fn pump_frames(
     gen: u64,
     video: Arc<TrackLocalStaticSample>,
+    video_ssrc: u32,
+    sender: Arc<dyn RtpSender>,
     frames: broadcast::Sender<Arc<Frame>>,
     gop: Arc<Mutex<GopCache>>,
     cancel: Cancel,
@@ -1079,7 +1099,30 @@ async fn pump_frames(
     // Subscribe before snapshotting the cache: duplicated frames are harmless,
     // a gap would make the decoder wait for the next keyframe.
     let cached = gop.lock().map(|g| g.snapshot()).unwrap_or_default();
-    log_info!("event=pump.start gen={gen} cached_frames={}", cached.len());
+    // 0.21 stamps the caller-supplied payload type on every packet and the
+    // core rejects types that do not match a negotiated sender codec, so
+    // resolve the negotiated H264 payload type once here (the pump only
+    // starts after Connected, when negotiation has settled).
+    let mut payload_type = None;
+    for _ in 0..20 {
+        if let Ok(params) = sender.get_parameters().await {
+            payload_type = params
+                .rtp_parameters
+                .codecs
+                .iter()
+                .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case("video/H264"))
+                .map(|c| c.payload_type);
+            if payload_type.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let Some(payload_type) = payload_type else {
+        log_info!("event=pump.no_payload_type gen={gen} action=exit");
+        return;
+    };
+    log_info!("event=pump.start gen={gen} cached_frames={} payload_type={payload_type}", cached.len());
     let mut written = 0u64;
     let mut written_bytes = 0u64;
     let mut first = true;
@@ -1092,7 +1135,7 @@ async fn pump_frames(
         if cancel.is_cancelled() {
             return;
         }
-        if write_frame(gen, &video, &frame, &stats).await {
+        if write_frame(gen, &video, video_ssrc, payload_type, &frame, &stats).await {
             written += 1;
             written_bytes += frame.data.len() as u64;
             if first {
@@ -1120,7 +1163,7 @@ async fn pump_frames(
             }
             received = rx.recv() => match received {
                 Ok(frame) => {
-                    if write_frame(gen, &video, &frame, &stats).await {
+                    if write_frame(gen, &video, video_ssrc, payload_type, &frame, &stats).await {
                         written += 1;
                         written_bytes += frame.data.len() as u64;
                         if first {
@@ -1381,8 +1424,9 @@ fn servers_from_json(body: &[u8]) -> Result<(Vec<RTCIceServer>, bool, usize)> {
         let mut kept = Vec::new();
         for url in urls {
             if url.starts_with("turn:") || url.starts_with("turns:") {
-                // webrtc-ice 0.12 implements TURN over UDP only; TCP/TLS variants
-                // would stall ICE gathering, so drop them instead of advertising.
+                // TURN over TCP/TLS variants are dropped instead of advertised:
+                // UDP relay is the proven path for this host (kept from the
+                // 0.12 era; revisit only with a real-device session).
                 let udp = url.starts_with("turn:")
                     && (url.contains("transport=udp") || !url.contains("transport="));
                 if !udp || !has_credentials {
@@ -1696,27 +1740,27 @@ fn candidate_type_short(debug_name: &str) -> String {
     .to_string()
 }
 
-async fn log_ice_path(pc: Arc<RTCPeerConnection>, gen: u64) {
+async fn log_ice_path(pc: Arc<dyn PeerConnection>, gen: u64) {
     // Sample after media has actually flowed: right at Connected every pair has
     // zero bytes and the winner is not yet meaningful.
     tokio::time::sleep(Duration::from_millis(800)).await;
-    let report = pc.get_stats().await;
+    let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
     let mut local_types: HashMap<String, String> = HashMap::new();
     let mut remote_types: HashMap<String, String> = HashMap::new();
-    for (id, item) in &report.reports {
+    for item in report.iter() {
         match item {
-            StatsReportType::LocalCandidate(candidate) => {
-                local_types.insert(id.clone(), candidate_type_short(&format!("{:?}", candidate.candidate_type)));
+            RTCStatsReportEntry::LocalCandidate(candidate) => {
+                local_types.insert(item.id().to_string(), candidate_type_short(&format!("{:?}", candidate.candidate_type)));
             }
-            StatsReportType::RemoteCandidate(candidate) => {
-                remote_types.insert(id.clone(), candidate_type_short(&format!("{:?}", candidate.candidate_type)));
+            RTCStatsReportEntry::RemoteCandidate(candidate) => {
+                remote_types.insert(item.id().to_string(), candidate_type_short(&format!("{:?}", candidate.candidate_type)));
             }
             _ => {}
         }
     }
     let mut best: Option<(i64, bool, String, f64, u64, u64, String, String)> = None;
-    for item in report.reports.values() {
-        if let StatsReportType::CandidatePair(pair) = item {
+    for item in report.iter() {
+        if let RTCStatsReportEntry::IceCandidatePair(pair) = item {
             // Prefer a nominated pair, then the one actually carrying media.
             let score = (pair.nominated as i64) * 1_000_000_000_000 + pair.bytes_sent as i64;
             if best.as_ref().map(|current| score > current.0).unwrap_or(true) {
@@ -1742,9 +1786,10 @@ async fn log_ice_path(pc: Arc<RTCPeerConnection>, gen: u64) {
                 rtt * 1000.0
             );
             if debug_enabled() {
-                for (id, item) in &report.reports {
+                for item in report.iter() {
+                    let id = item.id();
                     match item {
-                        StatsReportType::CandidatePair(pair) => log_debug!(
+                        RTCStatsReportEntry::IceCandidatePair(pair) => log_debug!(
                             "event=ice.pair id={id} local={} remote={} nominated={} state={:?} rtt_ms={:.1} sent={} recv={}",
                             pair.local_candidate_id,
                             pair.remote_candidate_id,
@@ -1754,17 +1799,17 @@ async fn log_ice_path(pc: Arc<RTCPeerConnection>, gen: u64) {
                             pair.bytes_sent,
                             pair.bytes_received
                         ),
-                        StatsReportType::LocalCandidate(candidate) => log_debug!(
-                            "event=ice.candidate side=local id={id} type={:?} ip={} port={} proto={}",
+                        RTCStatsReportEntry::LocalCandidate(candidate) => log_debug!(
+                            "event=ice.candidate side=local id={id} type={:?} ip={} port={} proto={:?}",
                             candidate.candidate_type,
-                            candidate.ip,
+                            candidate.address.as_deref().unwrap_or(""),
                             candidate.port,
                             candidate.relay_protocol
                         ),
-                        StatsReportType::RemoteCandidate(candidate) => log_debug!(
-                            "event=ice.candidate side=remote id={id} type={:?} ip={} port={} proto={}",
+                        RTCStatsReportEntry::RemoteCandidate(candidate) => log_debug!(
+                            "event=ice.candidate side=remote id={id} type={:?} ip={} port={} proto={:?}",
                             candidate.candidate_type,
-                            candidate.ip,
+                            candidate.address.as_deref().unwrap_or(""),
                             candidate.port,
                             candidate.relay_protocol
                         ),
@@ -1774,6 +1819,205 @@ async fn log_ice_path(pc: Arc<RTCPeerConnection>, gen: u64) {
             }
         }
         None => log_debug!("event=ice.path gen={gen} no_candidate_pairs"),
+    }
+}
+
+
+/// Fresh (media engine, interceptor registry, setting engine) for one
+/// PeerConnection. 0.21's builder consumes all three and the registry is
+/// not Clone, so this runs per peer; it is also run once at startup so
+/// configuration failures surface before the first offer.
+fn webrtc_config() -> Result<(MediaEngine, Registry, SettingEngine)> {
+    let mut media = MediaEngine::default();
+    media.register_default_codecs()?;
+    let registry = register_default_interceptors(Registry::new(), &mut media)?;
+    // DTLS fix (SWAYRTC-DTLS-DIAG-2026-12-03 sec.5-1): the SRTP stack
+    // panicked (generic-array 32 vs 16) when SRTP_AEAD_AES_256_GCM was
+    // negotiated. Exclude the 256-GCM profile on the host so no client can
+    // negotiate it; kept across the 0.21 migration until a real-device
+    // session proves the new stack handles it.
+    let setting_engine = SettingEngineBuilder::new()
+        .with_srtp_protection_profiles(vec![
+            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
+        ])
+        .build();
+    Ok((media, registry, setting_engine))
+}
+
+/// Per-peer event handler (0.21 replaces the on_* callback registrations
+/// with this trait). Holds everything the old closures captured.
+struct PeerHandler {
+    gen: u64,
+    signal: Signal,
+    public_ips: PublicIps,
+    advertised: AtomicU64,
+    relay_only: bool,
+    evt_tx: mpsc::UnboundedSender<Event>,
+    input_tx: mpsc::Sender<Value>,
+    last_button_seq: Arc<Mutex<HashMap<u64, u64>>>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for PeerHandler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        let gen = self.gen;
+        let Ok(data) = event.candidate.to_json() else {
+            return;
+        };
+        let text = data.candidate.clone();
+        if text.is_empty() {
+            return;
+        }
+        // Poison here must not wedge candidate advertisement for this peer:
+        // recover the guard and advertise with the last known set (audit C-11).
+        let seen: Vec<Ipv4Addr> =
+            read_or_recover("public_ips.on_ice_candidate", self.public_ips.read())
+                .iter()
+                .map(|(ip, _)| *ip)
+                .collect();
+        if self.advertised.fetch_add(1, Ordering::Relaxed) == 0 {
+            // Per-peer advertisement summary: proves a re-created peer
+            // registers its own candidate handler and that the public IPv4
+            // set is advertised again.
+            log_info!(
+                "event=ice.advertise gen={gen} public_ips={} {:?}",
+                seen.len(),
+                seen
+            );
+        }
+        if text.contains(" typ relay") {
+            // TURN fallback is actually available: relay candidate gathered.
+            log_info!("event=ice.relay_candidate gen={gen} {text}");
+        } else if self.relay_only {
+            log_debug!("event=ice.local_skipped gen={gen} reason=relay_only");
+            return;
+        } else {
+            log_debug!("event=ice.local gen={gen} {text}");
+        }
+        self.signal
+            .send(json!({ "type": "candidate", "candidate": data.clone() }));
+        for public in seen {
+            if let Some(extra) = public_variant(&text, public) {
+                let mut copy = data.clone();
+                copy.candidate = extra.clone();
+                log_debug!("event=ice.local_public gen={gen} {extra}");
+                self.signal
+                    .send(json!({ "type": "candidate", "candidate": copy }));
+            }
+        }
+    }
+
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        log_debug!("event=ice.state gen={} state={state:?}", self.gen);
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        log_debug!("event=ice.gathering gen={} state={state:?}", self.gen);
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        log_info!("event=pc.state gen={} state={state}", self.gen);
+        let _ = self.evt_tx.send(Event::PeerStatus {
+            gen: self.gen,
+            state,
+        });
+    }
+
+    async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        // Three channels: "control" is reliable/ordered (keys, wheel,
+        // text - losing a keyup leaves the key held down), "motion" is
+        // unreliable/unordered (newest pointer position wins) and
+        // "buttons" is reliable but unordered, so a retransmitted click
+        // cannot hold up the next one.
+        let label = match dc.label().await {
+            Ok(label) => label,
+            Err(_) => return,
+        };
+        if label != "control" && label != "motion" && label != "buttons" {
+            let _ = dc.close().await;
+            return;
+        }
+        log_info!("event=datachannel.open label={label}");
+        let input_tx = self.input_tx.clone();
+        let last_button_seq = self.last_button_seq.clone();
+        // 0.21 delivers messages by polling the channel; one task per
+        // channel replaces the old on_message callback.
+        tokio::spawn(async move {
+            let is_motion = label == "motion";
+            while let Some(event) = dc.poll().await {
+                let DataChannelEvent::OnMessage(msg) = event else {
+                    continue;
+                };
+                if msg.data.len() > 512 {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(&msg.data) else {
+                    continue;
+                };
+                let Some(kind) = value.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                if kind == "ping" {
+                    // Latency probe: echo the viewer's timestamp untouched.
+                    let t = value.get("t").cloned().unwrap_or(json!(0));
+                    let _ = dc
+                        .send_text(&format!(r#"{{"type":"pong","t":{t}}}"#))
+                        .await;
+                    continue;
+                }
+                if is_motion && kind != "move" {
+                    continue;
+                }
+                if label == "buttons" {
+                    // Unordered delivery: a retransmitted click can land
+                    // after a newer one. Keep the newest sequence per
+                    // button so a stale event cannot leave it stuck.
+                    if kind != "button" {
+                        continue;
+                    }
+                    let seq = value.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let button = value.get("button").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let mut last =
+                        lock_or_recover("input.last_button_seq", last_button_seq.lock());
+                    let entry = last.entry(button).or_insert(0);
+                    if seq != 0 && seq <= *entry {
+                        continue;
+                    }
+                    if seq != 0 {
+                        *entry = seq;
+                    }
+                }
+                if matches!(kind, "move" | "button" | "wheel" | "key" | "text") {
+                    // The viewer stamps input with its Date.now(); both ends
+                    // share this clock, so this is the real one way input
+                    // latency of the data channel plus host dispatch.
+                    if std::env::var("SWAYRTC_DEBUG").as_deref() == Ok("1") {
+                        let now = epoch_ms() as i64;
+                        match value.get("t").and_then(Value::as_i64) {
+                            Some(t) => eprintln!(
+                                "[swayrtc-host] event=input.recv kind={kind} age_ms={} ts={now}",
+                                now - t
+                            ),
+                            None => eprintln!(
+                                "[swayrtc-host] event=input.recv kind={kind} ts={now}"
+                            ),
+                        }
+                    }
+                    if is_motion {
+                        // Stale motion is disposable; never stall the
+                        // WebRTC callback waiting for mouse movements.
+                        let _ = input_tx.try_send(value);
+                    } else {
+                        // Reliable control events must not be silently
+                        // dropped when the input queue fills up.
+                        let _ = input_tx.send(value).await;
+                    }
+                }
+            }
+            log_debug!("event=datachannel.closed label={label}");
+        });
     }
 }
 
@@ -1835,7 +2079,6 @@ impl SessionEnd {
 }
 
 struct Host {
-    api: Arc<API>,
     /// Recently observed public IPv4 addresses used to advertise reachable
     /// host candidates through the carrier NAT (the LAN address alone is
     /// useless to a remote viewer, and the carrier alternates egress IPs).
@@ -1864,28 +2107,12 @@ impl Host {
         public_ips: PublicIps,
         ice: Arc<IceConfigCache>,
     ) -> Result<Self> {
-        let mut media = MediaEngine::default();
-        media.register_default_codecs()?;
-        let registry = register_default_interceptors(Registry::new(), &mut media)?;
-        // DTLS fix (SWAYRTC-DTLS-DIAG-2026-12-03 sec.5-1): webrtc-srtp 0.14.0
-        // panics (generic-array 32 vs 16) when SRTP_AEAD_AES_256_GCM is
-        // negotiated, because its AEAD cipher is Aes128Gcm-only. Exclude the
-        // 256-GCM profile on the host so no client can negotiate it.
-        let mut setting_engine = SettingEngine::default();
-        setting_engine.set_srtp_protection_profiles(vec![
-            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80,
-            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
-        ]);
-        let api = Arc::new(
-            APIBuilder::new()
-                .with_media_engine(media)
-                .with_interceptor_registry(registry)
-                .with_setting_engine(setting_engine)
-                .build(),
-        );
+        // 0.21 consumes the media/setting engines and the interceptor
+        // registry per PeerConnection (the registry is not Clone), so they
+        // are built fresh in create_peer. Build once here anyway so a
+        // configuration panic/error still fails startup, as before.
+        let _ = webrtc_config()?;
         Ok(Self {
-            api,
             public_ips,
             ice,
             signal: Signal::new(),
@@ -2170,8 +2397,13 @@ impl Host {
                 }
                 let needs_pump = self.peer.as_ref().and_then(|p| p.pump.as_ref()).is_none();
                 if needs_pump {
-                    let (video, cancel) = match self.peer.as_ref() {
-                        Some(peer) => (peer.video.clone(), peer.cancel.clone()),
+                    let (video, video_ssrc, sender, cancel) = match self.peer.as_ref() {
+                        Some(peer) => (
+                            peer.video.clone(),
+                            peer.video_ssrc,
+                            peer.sender.clone(),
+                            peer.cancel.clone(),
+                        ),
                         None => return,
                     };
                     // Watch the pump (audit C-10): a panic inside
@@ -2186,6 +2418,8 @@ impl Host {
                     let pump_handle = tokio::spawn(pump_frames(
                         gen,
                         video,
+                        video_ssrc,
+                        sender,
                         self.capture.frames.clone(),
                         self.capture.gop.clone(),
                         cancel,
@@ -2294,106 +2528,6 @@ impl Host {
             "event=ice.servers turn={turn} count={} relay_only={relay_only}",
             ice_servers.len()
         );
-        let pc = Arc::new(
-            self.api
-                .new_peer_connection(RTCConfiguration {
-                    ice_servers,
-                    ..Default::default()
-                })
-                .await?,
-        );
-        let video = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: "video/H264".to_string(),
-                clock_rate: 90000,
-                ..Default::default()
-            },
-            "desktop".to_string(),
-            "swayrtc".to_string(),
-        ));
-        let sender = pc
-            .add_track(video.clone() as Arc<dyn TrackLocal + Send + Sync>)
-            .await?;
-        let drain = tokio::spawn(async move {
-            let mut buf = vec![0u8; 1500];
-            while sender.read(&mut buf).await.is_ok() {}
-        });
-
-        // ---- local ICE candidate advertisement. Keep this in sync with the
-        // ---- NAT/public-IP work: normal host candidates plus the same socket
-        // ---- under every recently observed public IPv4 (port preserving NAT).
-        let signal = self.signal.clone();
-        let ice_public = self.public_ips.clone();
-        let advertised = Arc::new(AtomicU64::new(0));
-        let advertised_first = advertised.clone();
-        pc.on_ice_candidate(Box::new(move |candidate| {
-            let signal = signal.clone();
-            let public_ips = ice_public.clone();
-            let advertised = advertised_first.clone();
-            Box::pin(async move {
-                if let Some(candidate) = candidate {
-                    if let Ok(data) = candidate.to_json() {
-                        let text = data.candidate.clone();
-                        // Poison here must not wedge candidate
-                        // advertisement for this peer: recover the guard
-                        // and advertise with the last known set (audit C-11).
-                        let seen: Vec<Ipv4Addr> = read_or_recover("public_ips.on_ice_candidate", public_ips.read())
-                            .iter()
-                            .map(|(ip, _)| *ip)
-                            .collect();
-                        if advertised.fetch_add(1, Ordering::Relaxed) == 0 {
-                            // Per-peer advertisement summary: proves a re-created
-                            // peer registers its own candidate handler and that
-                            // the public IPv4 set is advertised again.
-                            log_info!(
-                                "event=ice.advertise gen={gen} public_ips={} {:?}",
-                                seen.len(),
-                                seen
-                            );
-                        }
-                        if text.contains(" typ relay") {
-                            // TURN fallback is actually available: relay candidate gathered.
-                            log_info!("event=ice.relay_candidate gen={gen} {text}");
-                        } else if relay_only {
-                            log_debug!("event=ice.local_skipped gen={gen} reason=relay_only");
-                            return;
-                        } else {
-                            log_debug!("event=ice.local gen={gen} {text}");
-                        }
-                        signal.send(json!({ "type": "candidate", "candidate": data.clone() }));
-                        for public in seen {
-                            if let Some(extra) = public_variant(&text, public) {
-                                let mut copy = data.clone();
-                                copy.candidate = extra.clone();
-                                log_debug!("event=ice.local_public gen={gen} {extra}");
-                                signal.send(json!({ "type": "candidate", "candidate": copy }));
-                            }
-                        }
-                    }
-                }
-            })
-        }));
-
-        if debug_enabled() {
-            pc.on_ice_connection_state_change(Box::new(move |state| {
-                log_debug!("event=ice.state gen={gen} state={state}");
-                Box::pin(async move {})
-            }));
-            pc.on_ice_gathering_state_change(Box::new(move |state| {
-                log_debug!("event=ice.gathering gen={gen} state={state}");
-                Box::pin(async move {})
-            }));
-        }
-
-        let evt_tx = self.evt_tx.clone();
-        pc.on_peer_connection_state_change(Box::new(move |state| {
-            let evt_tx = evt_tx.clone();
-            Box::pin(async move {
-                log_info!("event=pc.state gen={gen} state={state}");
-                let _ = evt_tx.send(Event::PeerStatus { gen, state });
-            })
-        }));
-
         // One input worker per peer, shared by both DataChannels. Splitting
         // them created two independent virtual pointers/keyboards: the motion
         // device could race the button device, causing intermittent misses.
@@ -2412,108 +2546,79 @@ impl Host {
             }
             log_debug!("event=input.worker_stopped gen={gen}");
         });
-        // Control DataChannel: allowlisted input forwarding + RTT ping/pong.
-        let last_button_seq: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        pc.on_data_channel(Box::new(move |dc| {
-            let input_tx = input_tx.clone();
-            let last_button_seq = last_button_seq.clone();
-            Box::pin(async move {
-                // Three channels: "control" is reliable/ordered (keys, wheel,
-                // text - losing a keyup leaves the key held down), "motion" is
-                // unreliable/unordered (newest pointer position wins) and
-                // "buttons" is reliable but unordered, so a retransmitted click
-                // cannot hold up the next one.
-                let label = dc.label().to_string();
-                if label != "control" && label != "motion" && label != "buttons" {
-                    let _ = dc.close().await;
-                    return;
-                }
-                log_info!("event=datachannel.open label={label}");
-                let is_motion = label == "motion";
-                // A strong Arc<RTCDataChannel> captured by its own callback
-                // forms a reference cycle and leaks the channel on reconnect.
-                let dc_weak = Arc::downgrade(&dc);
-                dc.on_message(Box::new(move |msg| {
-                    let input_tx = input_tx.clone();
-                    let dc_weak = dc_weak.clone();
-                    let label = label.clone();
-                    let last_button_seq = last_button_seq.clone();
-                    Box::pin(async move {
-                        if msg.data.len() > 512 {
-                            return;
-                        }
-                        let Ok(value) = serde_json::from_slice::<Value>(&msg.data) else {
-                            return;
-                        };
-                        let Some(kind) = value.get("type").and_then(Value::as_str) else {
-                            return;
-                        };
-                        if kind == "ping" {
-                            // Latency probe: echo the viewer's timestamp untouched.
-                            let t = value.get("t").cloned().unwrap_or(json!(0));
-                            if let Some(dc_tx) = dc_weak.upgrade() {
-                                let _ = dc_tx.send_text(format!(r#"{{"type":"pong","t":{t}}}"#)).await;
-                            }
-                            return;
-                        }
-                        if is_motion && kind != "move" {
-                            return;
-                        }
-                        if label == "buttons" {
-                            // Unordered delivery: a retransmitted click can land
-                            // after a newer one. Keep the newest sequence per
-                            // button so a stale event cannot leave it stuck.
-                            if kind != "button" {
-                                return;
-                            }
-                            let seq = value.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let button = value.get("button").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let mut last = lock_or_recover("input.last_button_seq", last_button_seq.lock());
-                            let entry = last.entry(button).or_insert(0);
-                            if seq != 0 && seq <= *entry {
-                                return;
-                            }
-                            if seq != 0 {
-                                *entry = seq;
-                            }
-                        }
-                        if matches!(kind, "move" | "button" | "wheel" | "key" | "text") {
-                            // The viewer stamps input with its Date.now(); both ends
-                            // share this clock, so this is the real one way input
-                            // latency of the data channel plus host dispatch.
-                            if std::env::var("SWAYRTC_DEBUG").as_deref() == Ok("1") {
-                                let now = epoch_ms() as i64;
-                                match value.get("t").and_then(Value::as_i64) {
-                                    Some(t) => eprintln!(
-                                        "[swayrtc-host] event=input.recv kind={kind} age_ms={} ts={now}",
-                                        now - t
-                                    ),
-                                    None => eprintln!("[swayrtc-host] event=input.recv kind={kind} ts={now}"),
-                                }
-                            }
-                            if is_motion {
-                                // Stale motion is disposable; never stall the
-                                // WebRTC callback waiting for mouse movements.
-                                let _ = input_tx.try_send(value);
-                            } else {
-                                // Reliable control events must not be silently
-                                // dropped when the input queue fills up.
-                                let _ = input_tx.send(value).await;
-                            }
-                        }
-                    })
-                }));
-            })
-        }));
+
+        let (media, registry, setting_engine) = webrtc_config()?;
+        let handler = Arc::new(PeerHandler {
+            gen,
+            signal: self.signal.clone(),
+            public_ips: self.public_ips.clone(),
+            advertised: AtomicU64::new(0),
+            relay_only,
+            evt_tx: self.evt_tx.clone(),
+            input_tx,
+            last_button_seq: Arc::new(Mutex::new(HashMap::new())),
+        });
+        let config = RTCConfigurationBuilder::new()
+            .with_ice_servers(ice_servers)
+            .build();
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(config)
+                .with_media_engine(media)
+                .with_interceptor_registry(registry)
+                .with_setting_engine(setting_engine)
+                .with_handler(handler)
+                .with_udp_addrs(vec!["0.0.0.0:0"])
+                .build()
+                .await?,
+        );
+        // 0.21 tracks are described by a MediaStreamTrack with one encoding
+        // per SSRC; the SSRC is ours to choose and write_sample addresses
+        // samples by it. Derive it from time+gen (no rand dependency).
+        let video_ssrc = {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x5EED);
+            ((nanos ^ (gen << 32) ^ (nanos >> 32)) as u32) | 1
+        };
+        let video = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            MediaStreamTrack::new(
+                "swayrtc".to_string(),
+                "desktop".to_string(),
+                "desktop".to_string(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(video_ssrc),
+                        ..Default::default()
+                    },
+                    codec: RTCRtpCodec {
+                        mime_type: "video/H264".to_string(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line:
+                            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                                .to_string(),
+                        rtcp_feedback: vec![],
+                    },
+                    ..Default::default()
+                }],
+            ),
+        )?);
+        let sender = pc
+            .add_track(video.clone() as Arc<dyn TrackLocal>)
+            .await?;
 
         Ok(PeerSession {
             gen,
             pc,
             video,
+            video_ssrc,
+            sender,
             cancel,
             pump: None,
-            drain,
         })
     }
 
