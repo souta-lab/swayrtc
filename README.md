@@ -19,7 +19,7 @@ Sway output and injects real Wayland input.
 
 Capture is a custom wlr-screencopy client with three encode paths: software
 x264 (the default, latency first), VA-API, and a **cross-GPU zero-copy
-pipeline** — the AMD GPU's VPP converts the captured dma-buf to NV12, the
+pipeline**: the AMD GPU's VPP converts the captured dma-buf to NV12, the
 Intel GPU encodes it with VA-API, and no pixel ever touches the CPU
 (~4% CPU at 1080p60; see *Zero copy: working, as an option* below).
 
@@ -123,7 +123,7 @@ Environment=SWAYRTC_CAPTURE_BIN=/path/to/swayrtc/capture-sway.sh
 ### Cloudflare Tunnel
 
 `~/.cloudflared/swayrtc.yml` publishes `swayrtc.example.com` to
-`http://127.0.0.1:8777` on its own tunnel id. Cloudflare Access is **not** used —
+`http://127.0.0.1:8777` on its own tunnel id. Cloudflare Access is **not** used:
 the application has its own PAM login. Only signaling/UI travel through the
 tunnel; media never does.
 
@@ -160,7 +160,7 @@ That combination cannot be traversed with STUN alone, and the carrier also
 rotates the public IPv4 over time. Direct UDP therefore stays available but is
 *not* the default: `iceTransportPolicy` is `relay`, so media always goes through
 Cloudflare's TURN relay. DTLS-SRTP is end to end, so the relay only forwards
-encrypted packets — it cannot read the screen.
+encrypted packets; it cannot read the screen.
 
 `PATH POLICY` in the UI offers `TURN relay` (default), `Auto` (direct first,
 relay as fallback) and `Direct only` (advanced, for LAN / non-CGNAT use).
@@ -385,7 +385,7 @@ its tunnel) are stopped and disabled; nothing in this repository depends on them
 ## ⚠️ Known limitations
 
 * One viewer at a time; a second viewer takes over the session.
-* Text injection goes through `wtype` and follows the host keyboard layout —
+* Text injection goes through `wtype` and follows the host keyboard layout;
   CJK input needs an IME on the host, which is out of scope here.
 * No audio.
 * Media goes through Cloudflare TURN by default: expect one extra network hop and
