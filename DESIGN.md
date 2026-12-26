@@ -32,7 +32,7 @@ vars. Concretely:
 | Session/output discovery lives outside the binaries | `host-start.sh` shells out to `tools/resolve-session.sh` → `tools/resolve-session.py`, which reads the compositor's fds, matches sway IPC sockets against output names, prefers connectors starting with HDMI/DP/eDP, and creates a headless output inside the session when no monitor is attached |
 | Media goes through a TURN relay by default (the reference deployment sits behind CGNAT on both ends) | `SWAYRTC_RELAY_ONLY` handling in `native/src/main.rs`; `PATH POLICY` default in the web UI |
 
-Nothing here is wrong for the reference machine — the measured numbers in
+Nothing here is wrong for the reference machine, the measured numbers in
 the README come from exactly these choices. The problem is that the
 *knowledge* ("which GPU can convert", "which can encode", "the LP encoder
 behaves like this") lives in comments and in the operator's head, so the
@@ -75,7 +75,7 @@ Two capability subtleties the probe has to get right:
   `VAEntrypointEncSliceLP`.** The Intel Gen9 low-power encoder exposes
   *only* the LP form. A probe that looks for `EncSlice` alone reports the
   reference machine's Intel GPU as "no encoder" and the whole pipeline
-  design collapses — this is the single easiest detection bug to write.
+  design collapses, this is the single easiest detection bug to write.
 
 The probe is a hypothesis, not a proof: an advertised entrypoint does not
 guarantee a specific conversion works (the README documents
@@ -104,7 +104,7 @@ Device {
 ```
 
 The plan only depends on `vpp`, `h264_encode` (ConstrainedBaseline is the
-profile that matters — browsers will not decode the others reliably in
+profile that matters, browsers will not decode the others reliably in
 this pipeline, per the README's design notes), and which device is the
 capture source.
 
@@ -114,9 +114,9 @@ The compositor's frames originate on one GPU: the one driving the output
 being captured. The probe decides which, in this order:
 
 1. `SWAYRTC_CAPTURE_DEVICE` override (explicit operator choice wins).
-2. The device owning a connected physical connector — definitive when a
+2. The device owning a connected physical connector, definitive when a
    monitor is attached.
-3. The `boot_vga` device — when every connector is disconnected the
+3. The `boot_vga` device, when every connector is disconnected the
    session is headless, and wlroots renders headless buffers on its
    primary GPU, which in practice is the boot/display GPU.
 4. The first render node (last resort).
@@ -142,8 +142,8 @@ the lowest render-node number. Strategy 1 is the common laptop case
 same device) and is worth stating explicitly: most machines are not the
 reference machine's two-vendor split, they are this.
 
-The planner prints its rejects as well as its choice — "strategy 1
-rejected: capture GPU has no H.264 encode entrypoint" — because on an
+The planner prints its rejects as well as its choice, "strategy 1
+rejected: capture GPU has no H.264 encode entrypoint", because on an
 unknown machine the reasoning *is* the debugging output.
 
 ### 2.5 Doctor UX
@@ -182,7 +182,7 @@ existing project it was compared against in the README):
 - CLI: `--output <name>`, `--fps <n>`,
   `--encoder auto|x264|vaapi|zerocopy`, `--probe` (print the plan and
   exit). `auto` is the planner of §2.4.
-- The probe/planner code moves with it — capability knowledge belongs to
+- The probe/planner code moves with it, capability knowledge belongs to
   the component that opens the GPUs.
 - Contract with SwayRTC stays what it already is: Annex-B H.264 on
   stdout, diagnostics on stderr, configuration by flags/env. SwayRTC
@@ -196,8 +196,8 @@ existing project it was compared against in the README):
 
 1. **Probe (this branch).** `swayrtc-probe` enumerates devices, builds
    the capability model via libva, runs the planner rules, prints the
-   plan. Acceptance: on the reference machine it selects strategy 2 —
-   convert on the AMD device, encode on Intel `renderD128` — matching
+   plan. Acceptance: on the reference machine it selects strategy 2 -
+   convert on the AMD device, encode on Intel `renderD128`: matching
    the hand-tuned configuration. No changes to the capture binaries,
    the host, or the running services.
 2. **Planner wiring + capture split.** The capture binaries consume the
@@ -243,8 +243,8 @@ Phase 2 is implemented on branch `feat/planner-integration`:
   the reason logged.
 - **Capture has a new home: [zerocap](https://github.com/souta-lab/zerocap)**
   (public). The split project is wlroots-generic rather than
-  Sway-specific — registry-based output enumeration, `ZEROCAP_*`
-  environment, `zerocap` / `zerocap-probe` binaries — and contains the
+  Sway-specific, registry-based output enumeration, `ZEROCAP_*`
+  environment, `zerocap` / `zerocap-probe` binaries, and contains the
   capture bin, the probe, the caps module and the `gpu/` zero-copy
   pipeline with the CLI of §3.
 - The in-tree capture code remains in place and production wiring is
