@@ -16,6 +16,7 @@
     policy: $("policy"), policyLive: $("policy-live"), policyNote: $("policy-note"), advanced: $("advanced"),
     resolution: $("resolution"), fps: $("fps"), jitter: $("jitter"), codec: $("codec"), loss: $("loss"),
     rtt: $("rtt"), ping: $("ping"), sigrtt: $("sigrtt"), uptime: $("uptime"),
+    estLatency: $("est-latency"), stateChanged: $("state-changed"),
     sumLive: $("sum-live"), footerState: $("footer-state"),
     telemetry: $("telemetry"), notice: $("notice"),
     sheet: $("keyboard-panel"), textForm: $("text-form"), textInput: $("text-input"),
@@ -83,6 +84,12 @@
     sigSentAt: 0, sigRtt: null,
     pingSamples: [], pingSent: 0,
     framePrev: null,
+    // Connection-state transition log (newest last, capped) and the latest
+    // one-way latency estimate, both surfaced in the telemetry rail.
+    statusLog: [],
+    statusText: "",
+    iceRttMs: null,
+    estLatencyMs: null,
     pressed: new Set(), buttons: new Set(),
     pos: { x: 0, y: 0 }, hasPos: false,
     mods: { ctrl: false, alt: false, shift: false, super: false },
@@ -130,6 +137,34 @@
     els.statusLed.className = klass;
     els.hudState.textContent = text;
     els.hudLed.className = klass;
+    // Record state transitions (including the reconnect ladder) so the rail
+    // shows where the session has been, not only where it is now. Repeated
+    // countdown ticks of the same retry collapse into one entry.
+    const base = text.replace(/ in \d+s$/, "");
+    if (base !== S.statusText) {
+      const prev = S.statusText;
+      S.statusText = base;
+      S.statusLog.push({ from: prev || null, to: base, at: Date.now() });
+      if (S.statusLog.length > 8) S.statusLog.shift();
+      if (els.stateChanged) {
+        const d = new Date(S.statusLog[S.statusLog.length - 1].at);
+        els.stateChanged.textContent = (prev ? prev + " → " : "") + base +
+          " · " + pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+        els.stateChanged.title = S.statusLog
+          .map((e) => (e.from ? e.from + " → " : "") + e.to)
+          .join("\n");
+      }
+    }
+  }
+
+  // One-way latency estimate from the parts the browser can see: half the
+  // ICE round trip plus the average time frames spend in the jitter buffer.
+  // Capture/encode time on the host is not visible here, so this is a floor.
+  function estimateLatencyMs(rttMs, jitterBufferMs) {
+    let total = null;
+    if (rttMs != null && Number.isFinite(rttMs)) total = (total || 0) + rttMs / 2;
+    if (jitterBufferMs != null && Number.isFinite(jitterBufferMs)) total = (total || 0) + jitterBufferMs;
+    return total;
   }
 
   function setChip(el, state) {
@@ -190,9 +225,11 @@
 
   function resetRows() {
     for (const el of [els.peer, els.ice, els.gathering, els.candidates, els.transport, els.path, els.resolution,
-      els.fps, els.jitter, els.codec, els.loss, els.rtt, els.ping]) {
-      el.textContent = "—";
+      els.fps, els.jitter, els.codec, els.loss, els.rtt, els.ping, els.estLatency]) {
+      if (el) el.textContent = "—";
     }
+    S.iceRttMs = null;
+    S.estLatencyMs = null;
     els.uptime.textContent = "—";
     els.sumLive.textContent = "—";
     els.hudMetrics.textContent = "—";
@@ -1234,6 +1271,7 @@
       els.path.title = (local?.address ? String(local.address).replace(/:\d+$/, "") + " (" + localType + ") → " : "") +
         (remote?.address ? String(remote.address).replace(/:\d+$/, "") + " (" + remoteType + ")" : "");
       els.rtt.textContent = fmtMs(pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null);
+      S.iceRttMs = pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
       if (relay !== S.relayInUse) {
         S.relayInUse = relay;
         renderTurnRow();
@@ -1293,7 +1331,19 @@
       const lost = inbound.packetsLost;
       els.loss.textContent = lost == null ? "—" : String(Math.max(0, lost));
 
+      const jitterBufferMs = inbound.jitterBufferDelay != null && inbound.jitterBufferEmittedCount
+        ? (inbound.jitterBufferDelay / inbound.jitterBufferEmittedCount) * 1000
+        : null;
+      S.estLatencyMs = estimateLatencyMs(S.iceRttMs, jitterBufferMs);
+      if (els.estLatency) {
+        els.estLatency.textContent = fmtMs(S.estLatencyMs);
+        els.estLatency.title = S.estLatencyMs == null ? "" :
+          "network ≈ " + fmtMs(S.iceRttMs == null ? null : S.iceRttMs / 2) +
+          " + jitter buffer ≈ " + fmtMs(jitterBufferMs) + " (excl. host capture/encode)";
+      }
+
       const summary = [els.resolution.textContent, els.fps.textContent !== "—" ? els.fps.textContent + " fps" : null,
+        S.estLatencyMs != null ? "≈" + Math.round(S.estLatencyMs) + " ms" : null,
         S.relayInUse ? (activePolicy() === "relay" ? "TURN" : "TURN fallback") : null]
         .filter(Boolean).join(" · ");
       if (summary) {
@@ -1393,6 +1443,12 @@
   }
   // Exposed for tools/latency-breakdown.mjs; harmless in production.
   window.__swayrtcPerf = { summary: frameProbeSummary, reset: () => { S.frameSamples.length = 0; } };
+  // Test hook for the status / latency display.
+  window.__swayrtcStatus = {
+    log: () => S.statusLog.slice(),
+    estimate: () => S.estLatencyMs,
+    estimateFrom: (rttMs, jitterBufferMs) => estimateLatencyMs(rttMs, jitterBufferMs),
+  };
   // Test hook for the frame-progress watchdog (audit A-1/A-2).
   window.__swayrtcFrameWatch = {
     state: (now = performance.now()) => frameStallState(now),
