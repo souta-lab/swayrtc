@@ -25,12 +25,13 @@ class El {
     this.width = 0;
     this.height = 0;
     this.error = null;
+    this._attrs = new Map();
     this._ctx = { drawImage() {} };
   }
   addEventListener() {}
   removeEventListener() {}
-  setAttribute() {}
-  getAttribute() { return null; }
+  setAttribute(k, v) { this._attrs.set(k, String(v)); }
+  getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; }
   focus() {}
   appendChild(child) { this.children.push(child); return child; }
   remove() {}
@@ -135,6 +136,10 @@ describe("status transitions", () => {
     const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
     expect(html).toContain('id="est-latency"');
     expect(html).toContain('id="state-changed"');
+    expect(html).toContain('id="latency-graph"');
+    expect(html).toContain('id="latency-spark"');
+    expect(html).toContain('id="latency-line"');
+    expect(html).toContain('id="latency-range"');
   });
 });
 
@@ -149,5 +154,79 @@ describe("estimateLatencyMs via hook", () => {
     expect(hook.estimateFrom(null, 12)).toBe(12);
     expect(hook.estimateFrom(null, null)).toBeNull();
     expect(hook.estimate()).toBeNull();
+  });
+});
+
+describe("latency history graph", () => {
+  test("records recent N samples, ignores invalid inputs, and caps at historyMax", () => {
+    const { hook } = loadApp();
+    expect(hook.latencyHistory()).toEqual([]);
+
+    hook.pushLatency(null);
+    hook.pushLatency(undefined);
+    hook.pushLatency(NaN);
+    hook.pushLatency(Infinity);
+    hook.pushLatency(-5);
+    expect(hook.latencyHistory()).toEqual([]);
+
+    const cap = hook.historyMax;
+    expect(cap).toBeGreaterThanOrEqual(20);
+    for (let i = 1; i <= cap + 10; i++) {
+      hook.pushLatency(i);
+    }
+    const hist = hook.latencyHistory();
+    expect(hist.length).toBe(cap);
+    expect(hist[0]).toBe(11);
+    expect(hist[hist.length - 1]).toBe(cap + 10);
+  });
+
+  test("buildLatencySparkPoints handles empty, single, and multiple samples", () => {
+    const { hook } = loadApp();
+    expect(hook.sparkPoints([])).toBe("");
+
+    // Single sample draws a flat horizontal line across the full width.
+    const single = hook.sparkPoints([50]);
+    const singlePts = single.split(" ");
+    expect(singlePts.length).toBe(2);
+    expect(singlePts[0].startsWith("0,")).toBe(true);
+    expect(singlePts[1].startsWith("240,")).toBe(true);
+    expect(singlePts[0].split(",")[1]).toBe(singlePts[1].split(",")[1]);
+
+    // Multiple samples span x=[0..240] and higher latency has smaller y (higher on chart).
+    const multi = hook.sparkPoints([20, 100, 40]);
+    const pts = multi.split(" ").map((p) => p.split(",").map(Number));
+    expect(pts.length).toBe(3);
+    expect(pts[0][0]).toBe(0);
+    expect(pts[1][0]).toBe(120);
+    expect(pts[2][0]).toBe(240);
+    expect(pts[1][1]).toBeLessThan(pts[2][1]);
+    expect(pts[2][1]).toBeLessThan(pts[0][1]);
+  });
+
+  test("updates SVG polyline, range label, severity level, and clears on reset", () => {
+    const { hook, documentStub } = loadApp();
+    const line = documentStub.getElementById("latency-line");
+    const range = documentStub.getElementById("latency-range");
+    const spark = documentStub.getElementById("latency-spark");
+
+    hook.pushLatency(22);
+    hook.pushLatency(48);
+    expect(line.getAttribute("points")).not.toBe("");
+    expect(range.textContent).toBe("22–48 ms");
+    expect(range.title).toContain("samples: 2");
+    expect(spark.dataset.level).toBeUndefined();
+
+    hook.pushLatency(95);
+    expect(spark.dataset.level).toBe("warn");
+    expect(range.textContent).toBe("22–95 ms");
+
+    hook.pushLatency(160);
+    expect(spark.dataset.level).toBe("bad");
+
+    hook.resetLatency();
+    expect(hook.latencyHistory()).toEqual([]);
+    expect(line.getAttribute("points")).toBe("");
+    expect(range.textContent).toBe("—");
+    expect(spark.dataset.level).toBeUndefined();
   });
 });

@@ -200,6 +200,16 @@
         <div class="row"><dt>Signal RTT</dt><dd class="mono" id="sigrtt">—</dd></div>
         <div class="row"><dt>Session</dt><dd class="mono" id="uptime">—</dd></div>
       </dl>
+      <div class="latency-graph" id="latency-graph" aria-label="Estimated latency history">
+        <div class="latency-graph-head">
+          <span class="latency-graph-title">Latency trend</span>
+          <span class="latency-graph-range mono" id="latency-range">—</span>
+        </div>
+        <svg class="latency-spark" id="latency-spark" viewBox="0 0 240 44" preserveAspectRatio="none" role="img" aria-label="Estimated latency trend">
+          <line class="latency-grid" x1="0" y1="22" x2="240" y2="22"/>
+          <polyline class="latency-line" id="latency-line" points=""/>
+        </svg>
+      </div>
     </details>
 
     <details class="advanced" id="advanced">

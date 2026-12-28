@@ -17,6 +17,7 @@
     resolution: $("resolution"), fps: $("fps"), jitter: $("jitter"), codec: $("codec"), loss: $("loss"),
     rtt: $("rtt"), ping: $("ping"), sigrtt: $("sigrtt"), uptime: $("uptime"),
     estLatency: $("est-latency"), stateChanged: $("state-changed"),
+    latencyRange: $("latency-range"), latencySpark: $("latency-spark"), latencyLine: $("latency-line"),
     sumLive: $("sum-live"), footerState: $("footer-state"),
     telemetry: $("telemetry"), notice: $("notice"),
     sheet: $("keyboard-panel"), textForm: $("text-form"), textInput: $("text-input"),
@@ -61,6 +62,8 @@
   const FRAME_STALL_QUIET_MS = 15000;
   const FRAME_WATCH_GRACE_MS = 5000;
   const FRAME_MAX_RECOVERIES = 3;
+  // Rolling window of recent estimated-latency samples for the telemetry sparkline.
+  const LATENCY_HISTORY_MAX = 60;
 
   const POLICY_LABEL = { all: "Auto", relay: "TURN relay", direct: "Direct only" };
   const POLICY_NOTE = {
@@ -90,6 +93,7 @@
     statusText: "",
     iceRttMs: null,
     estLatencyMs: null,
+    latencyHistory: [],
     pressed: new Set(), buttons: new Set(),
     pos: { x: 0, y: 0 }, hasPos: false,
     mods: { ctrl: false, alt: false, shift: false, super: false },
@@ -167,6 +171,69 @@
     return total;
   }
 
+  // Convert a list of latency samples (ms) into an SVG polyline points string
+  // anchored at 0 ms on the bottom edge so spikes remain visually proportional.
+  function buildLatencySparkPoints(samples, width = 240, height = 44, pad = 4) {
+    if (!Array.isArray(samples) || samples.length === 0) return "";
+    const maxVal = Math.max(10, ...samples);
+    const usableH = Math.max(1, height - pad * 2);
+    const yFor = (v) => pad + (1 - clamp(v / maxVal, 0, 1)) * usableH;
+    if (samples.length === 1) {
+      const y = yFor(samples[0]).toFixed(1);
+      return "0," + y + " " + width + "," + y;
+    }
+    const step = width / (samples.length - 1);
+    return samples
+      .map((v, i) => (i * step).toFixed(1) + "," + yFor(v).toFixed(1))
+      .join(" ");
+  }
+
+  function renderLatencyHistory() {
+    const samples = S.latencyHistory;
+    if (els.latencyLine) {
+      els.latencyLine.setAttribute("points", buildLatencySparkPoints(samples));
+    }
+    if (!samples.length) {
+      if (els.latencyRange) {
+        els.latencyRange.textContent = "—";
+        els.latencyRange.title = "";
+      }
+      if (els.latencySpark) delete els.latencySpark.dataset.level;
+      return;
+    }
+    let min = Infinity, max = -Infinity, sum = 0;
+    for (const v of samples) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+    }
+    const avg = sum / samples.length;
+    const latest = samples[samples.length - 1];
+    if (els.latencyRange) {
+      els.latencyRange.textContent = Math.round(min) + "–" + Math.round(max) + " ms";
+      els.latencyRange.title = "samples: " + samples.length +
+        " · min " + Math.round(min) + " ms · avg " + Math.round(avg) +
+        " ms · max " + Math.round(max) + " ms";
+    }
+    if (els.latencySpark) {
+      if (latest >= 150) els.latencySpark.dataset.level = "bad";
+      else if (latest >= 80) els.latencySpark.dataset.level = "warn";
+      else delete els.latencySpark.dataset.level;
+    }
+  }
+
+  function recordLatencySample(ms) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return;
+    S.latencyHistory.push(ms);
+    if (S.latencyHistory.length > LATENCY_HISTORY_MAX) S.latencyHistory.shift();
+    renderLatencyHistory();
+  }
+
+  function resetLatencyHistory() {
+    S.latencyHistory.length = 0;
+    renderLatencyHistory();
+  }
+
   function setChip(el, state) {
     if (!el) return;
     if (el.dataset.state !== state) el.dataset.state = state;
@@ -230,6 +297,7 @@
     }
     S.iceRttMs = null;
     S.estLatencyMs = null;
+    resetLatencyHistory();
     els.uptime.textContent = "—";
     els.sumLive.textContent = "—";
     els.hudMetrics.textContent = "—";
@@ -1341,6 +1409,7 @@
           "network ≈ " + fmtMs(S.iceRttMs == null ? null : S.iceRttMs / 2) +
           " + jitter buffer ≈ " + fmtMs(jitterBufferMs) + " (excl. host capture/encode)";
       }
+      if (S.estLatencyMs != null) recordLatencySample(S.estLatencyMs);
 
       const summary = [els.resolution.textContent, els.fps.textContent !== "—" ? els.fps.textContent + " fps" : null,
         S.estLatencyMs != null ? "≈" + Math.round(S.estLatencyMs) + " ms" : null,
@@ -1448,6 +1517,11 @@
     log: () => S.statusLog.slice(),
     estimate: () => S.estLatencyMs,
     estimateFrom: (rttMs, jitterBufferMs) => estimateLatencyMs(rttMs, jitterBufferMs),
+    latencyHistory: () => S.latencyHistory.slice(),
+    pushLatency: (ms) => recordLatencySample(ms),
+    resetLatency: () => resetLatencyHistory(),
+    sparkPoints: (samples) => buildLatencySparkPoints(samples),
+    historyMax: LATENCY_HISTORY_MAX,
   };
   // Test hook for the frame-progress watchdog (audit A-1/A-2).
   window.__swayrtcFrameWatch = {
